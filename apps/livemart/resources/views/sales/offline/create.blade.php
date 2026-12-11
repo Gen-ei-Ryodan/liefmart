@@ -78,6 +78,10 @@
                         </div>
                     @endif
 
+                    @if($errors->any())
+                        <div class="alert alert-danger" role="alert">{{ $errors->first() }}</div>
+                    @endif
+
                     <form method="POST" action="{{ route('sales.offline.store') }}" id="offlineSaleForm">
                         @csrf
                         <input type="hidden" name="submission_token" value="{{ $submissionToken ?? session('offline_sale_submission_token') ?? (string) \Illuminate\Support\Str::uuid() }}">
@@ -752,9 +756,22 @@
         });
         
         let isSubmitting = false;
+        const offlineSaleForm = document.getElementById('offlineSaleForm');
+
+        // Ship item arrays as one field so PHP does not truncate large forms.
+        offlineSaleForm.addEventListener('formdata', ({ formData }) => {
+            const itemFields = {};
+            for (const name of new Set(formData.keys())) {
+                if (name.endsWith('[]')) {
+                    itemFields[name.slice(0, -2)] = formData.getAll(name);
+                    formData.delete(name);
+                }
+            }
+            formData.set('item_fields', JSON.stringify(itemFields));
+        });
 
         // Form validation before submission
-        document.getElementById('offlineSaleForm').addEventListener('submit', function(event) {
+        offlineSaleForm.addEventListener('submit', function(event) {
             if (isSubmitting) {
                 event.preventDefault();
                 return false;
@@ -840,11 +857,7 @@
         const paymentDetails = document.getElementById('payment-details');
         
         function togglePaymentDetails() {
-            if (statusSelect.value === 'paid') {
-                paymentDetails.style.display = 'block';
-            } else {
-                paymentDetails.style.display = 'none';
-            }
+            paymentDetails.classList.toggle('d-none', statusSelect.value !== 'paid');
         }
         
         statusSelect.addEventListener('change', togglePaymentDetails);
