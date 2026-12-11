@@ -240,12 +240,7 @@
                                         $totalOrderVolumeAfterRetur = 0.0;
 
                                         foreach($orderItems as $orderItem) {
-                                            $itemQtyReturIndividual = \App\Models\ReturPenjualanDetail::where('order_item_id', $orderItem->id)
-                                                ->whereHas('returPenjualan', function($q) {
-                                                    $q->whereIn('status', ['draft', 'selesai']);
-                                                })
-                                                ->sum('qty');
-                                            $itemQtyReturIndividual = (float) $itemQtyReturIndividual;
+                                            $itemQtyReturIndividual = (float) $returQtyByOrderItem->get($orderItem->id, 0);
 
                                             // Check if this is a package product and get total package quantity
                                             $itemPackageQuantity = 1;
@@ -338,12 +333,7 @@
 
                                             @php
                                                 // Calculate qty retur for this order item (online sales return)
-                                                $qtyReturIndividual = \App\Models\ReturPenjualanDetail::where('order_item_id', $item->id)
-                                                    ->whereHas('returPenjualan', function($q) {
-                                                        $q->whereIn('status', ['draft', 'selesai']);
-                                                    })
-                                                    ->sum('qty');
-                                                $qtyReturIndividual = (float) $qtyReturIndividual;
+                                                $qtyReturIndividual = (float) $returQtyByOrderItem->get($item->id, 0);
 
                                                 // Check if this is a package product and get total package quantity
                                                 $packageQuantity = 1; // Default for non-package products

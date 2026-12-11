@@ -28,7 +28,7 @@ class SalesAnalyticsController extends Controller
     public function salesByPlatformReport(Request $request)
     {
         $platforms = Platform::whereIn('name', ['Shopee Lamourad', 'Shopee Liefmarket', 'Tiktok Lamourad', 'Tiktok Liefmarket', 'Offline'])->get();
-        
+
         // Set default date range
         $startDate = $request->filled('start_date') ? $request->input('start_date') : Carbon::today()->format('Y-m-d');
         $endDate = $request->filled('end_date') ? $request->input('end_date') : Carbon::today()->format('Y-m-d');
@@ -42,23 +42,33 @@ class SalesAnalyticsController extends Controller
             $endDateCarbon = Carbon::today()->endOfDay();
         }
         
-        // Build base query with subqueries for total_value and total_volume (calculated in DB)
+        $sortBy = $request->input('sort', 'date_newest');
+        $requiresComputedSort = in_array($sortBy, [
+            'value_highest', 'value_lowest', 'volume_highest', 'volume_lowest',
+        ], true);
+
+        // Date sorting does not need per-order aggregate subqueries; totals for the
+        // current page can be computed from its eager-loaded order items.
         $baseQuery = Order::withoutGlobalScope('mainCategory')
             ->whereNotNull('platform_id')
             ->whereBetween('tanggal', [$startDateCarbon, $endDateCarbon])
-            ->selectRaw('orders.*')
-            ->selectRaw('(
+            ->selectRaw('orders.*');
+
+        if ($requiresComputedSort) {
+            $baseQuery
+                ->selectRaw('(
                 SELECT COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0)
                 FROM order_items
                 WHERE order_items.order_id = orders.id
                   AND order_items.quantity > 0
-            ) as total_value')
-            ->selectRaw('(
+                ) as total_value')
+                ->selectRaw('(
                 SELECT COALESCE(SUM(order_items.quantity), 0)
                 FROM order_items
                 WHERE order_items.order_id = orders.id
                   AND order_items.quantity > 0
-            ) as total_volume');
+                ) as total_volume');
+        }
         
         // Apply platform filter if set
         if ($request->filled('platform_id')) {
@@ -71,9 +81,6 @@ class SalesAnalyticsController extends Controller
                 ->whereColumn('order_items.order_id', 'orders.id')
                 ->where('order_items.quantity', '>', 0);
         });
-        
-        // Determine sort order
-        $sortBy = $request->input('sort', 'date_newest');
         
         switch ($sortBy) {
             case 'value_highest':
@@ -98,39 +105,28 @@ class SalesAnalyticsController extends Controller
         }
         
         // Use pagination instead of get() - much faster for large datasets
-        $orders = $baseQuery->with(['platform'])->paginate(50);
+        $relations = ['platform'];
+        if (!$requiresComputedSort) {
+            $relations['orderItems'] = function($query) {
+                $query->where('quantity', '>', 0);
+            };
+        }
+
+        $orders = $baseQuery->with($relations)->paginate(50);
         
         // Cast total_value and total_volume as float for proper display
-        $orders->getCollection()->transform(function($order) {
+        $orders->getCollection()->transform(function($order) use ($requiresComputedSort) {
+            if (!$requiresComputedSort) {
+                $order->total_value = $order->orderItems->sum(function($item) {
+                    return (float) $item->price_after_discount * (float) $item->quantity;
+                });
+                $order->total_volume = $order->orderItems->sum('quantity');
+            }
+
             $order->total_value = (float) $order->total_value;
             $order->total_volume = (float) $order->total_volume;
             return $order;
         });
-        
-        // Calculate summary using aggregate queries directly on orders/order_items (avoid passing tens of thousands of IDs to whereIn)
-        $summaryQuery = DB::table('order_items')
-            ->join('orders', 'order_items.order_id', '=', 'orders.id')
-            ->whereNotNull('orders.platform_id')
-            ->whereBetween('orders.tanggal', [$startDateCarbon, $endDateCarbon])
-            ->where('order_items.quantity', '>', 0);
-            
-        if ($request->filled('platform_id')) {
-            $summaryQuery->where('orders.platform_id', $request->platform_id);
-        }
-        
-        $summaryData = $summaryQuery
-            ->selectRaw('COUNT(DISTINCT orders.id) as total_orders')
-            ->selectRaw('COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0) as total_value')
-            ->selectRaw('COALESCE(SUM(order_items.quantity), 0) as total_volume')
-            ->first();
-
-        if (!$summaryData) {
-            $summaryData = (object)[
-                'total_orders' => 0,
-                'total_value' => 0,
-                'total_volume' => 0
-            ];
-        }
         
         // Get total returns count
         $totalReturns = ReturPenjualan::whereIn('order_id', function($q) use ($startDateCarbon, $endDateCarbon, $request) {
@@ -144,38 +140,30 @@ class SalesAnalyticsController extends Controller
             }
         })->count();
         
-        // Build summary array
-        $summary = [
-            'total_orders' => (int) $summaryData->total_orders,
-            'total_value' => (float) $summaryData->total_value,
-            'total_volume' => (float) $summaryData->total_volume,
-            'avg_order_value' => $summaryData->total_orders > 0 
-                ? (float) $summaryData->total_value / (int) $summaryData->total_orders 
-                : 0,
-            'avg_order_volume' => $summaryData->total_orders > 0 
-                ? (float) $summaryData->total_volume / (int) $summaryData->total_orders 
-                : 0,
-            'total_returns' => $totalReturns,
-        ];
-        
         // Get platform summary using aggregate query (lightweight)
         // Platform summary query directly via join (avoid passing tens of thousands of IDs to whereIn)
-        $platformSummaryQuery = DB::table('orders')
-            ->join('order_items', 'orders.id', '=', 'order_items.order_id')
-            ->join('platforms', 'orders.platform_id', '=', 'platforms.id')
-            ->whereNotNull('orders.platform_id')
-            ->whereBetween('orders.tanggal', [$startDateCarbon, $endDateCarbon])
-            ->where('order_items.quantity', '>', 0);
+        $orderItemTotals = DB::table('orders as summary_orders')
+            ->join('order_items as summary_items', 'summary_orders.id', '=', 'summary_items.order_id')
+            ->whereNotNull('summary_orders.platform_id')
+            ->whereBetween('summary_orders.tanggal', [$startDateCarbon, $endDateCarbon])
+            ->where('summary_items.quantity', '>', 0)
+            ->select('summary_orders.id as order_id', 'summary_orders.platform_id')
+            ->selectRaw('SUM(summary_items.price_after_discount * summary_items.quantity) as total_value')
+            ->selectRaw('SUM(summary_items.quantity) as total_volume')
+            ->groupBy('summary_orders.id', 'summary_orders.platform_id');
+
+        $platformSummaryQuery = DB::table('platforms')
+            ->joinSub($orderItemTotals, 'order_item_totals', 'platforms.id', '=', 'order_item_totals.platform_id');
             
         if ($request->filled('platform_id')) {
-            $platformSummaryQuery->where('orders.platform_id', $request->platform_id);
+            $platformSummaryQuery->where('order_item_totals.platform_id', $request->platform_id);
         }
         
         $platformSummary = $platformSummaryQuery
             ->select('platforms.id as platform_id', 'platforms.name as platform')
-            ->selectRaw('COUNT(DISTINCT orders.id) as order_count')
-            ->selectRaw('COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0) as total_value')
-            ->selectRaw('COALESCE(SUM(order_items.quantity), 0) as total_volume')
+            ->selectRaw('COUNT(*) as order_count')
+            ->selectRaw('COALESCE(SUM(order_item_totals.total_value), 0) as total_value')
+            ->selectRaw('COALESCE(SUM(order_item_totals.total_volume), 0) as total_volume')
             ->groupBy('platforms.id', 'platforms.name')
             ->get()
             ->map(function($item) {
@@ -192,6 +180,20 @@ class SalesAnalyticsController extends Controller
                         : 0,
                 ];
             });
+
+        // Derive the overall totals from the same platform aggregates instead of scanning order_items again.
+        $totalOrders = (int) $platformSummary->sum('order_count');
+        $totalValue = (float) $platformSummary->sum('total_value');
+        $totalVolume = (float) $platformSummary->sum('total_volume');
+
+        $summary = [
+            'total_orders' => $totalOrders,
+            'total_value' => $totalValue,
+            'total_volume' => $totalVolume,
+            'avg_order_value' => $totalOrders > 0 ? $totalValue / $totalOrders : 0,
+            'avg_order_volume' => $totalOrders > 0 ? $totalVolume / $totalOrders : 0,
+            'total_returns' => $totalReturns,
+        ];
         
         return view('analytics.sales_by_platform', [
             'orders' => $orders, // Paginated collection
@@ -228,125 +230,54 @@ class SalesAnalyticsController extends Controller
             $endDateCarbon = Carbon::today()->endOfDay();
         }
         
-        // Get order IDs in date range with platform filter
-        $orderIdsQuery = Order::withoutGlobalScope('mainCategory')
-            ->whereBetween('tanggal', [$startDateCarbon, $endDateCarbon])
-            ->whereNotNull('platform_id')
-            ->whereHas('orderItems.platformProduct.mappingBarang', function($query) {
-                $query->where('is_active', true);
-            });
-            
+        // Aggregate the active platform-product mappings in SQL instead of hydrating
+        // every matching order, order item, mapping, and product into PHP.
+        $packageQuantities = DB::table('mapping_barangs')
+            ->where('is_active', true)
+            ->select('platform_product_id')
+            ->selectRaw('SUM(quantity) as package_qty')
+            ->groupBy('platform_product_id');
+
+        $salesQuery = DB::table('orders as o')
+            ->join('order_items as oi', 'oi.order_id', '=', 'o.id')
+            ->join('mapping_barangs as mb', function($join) {
+                $join->on('mb.platform_product_id', '=', 'oi.platform_product_id')
+                    ->where('mb.is_active', true);
+            })
+            ->join('products as p', 'p.id', '=', 'mb.product_id')
+            ->joinSub($packageQuantities, 'pq', 'pq.platform_product_id', '=', 'mb.platform_product_id')
+            ->whereNotNull('o.platform_id')
+            ->whereBetween('o.tanggal', [$startDateCarbon, $endDateCarbon])
+            ->whereRaw('GREATEST(0, oi.quantity) * mb.quantity > 0');
+
         if ($request->has('platform_id') && !empty($request->platform_id)) {
-            $orderIdsQuery->where('platform_id', $request->platform_id);
+            $salesQuery->where('o.platform_id', $request->platform_id);
         }
-        
-        $orderIds = $orderIdsQuery->pluck('id')->toArray();
-        
-        // Get all retur details for these orders
-        $allReturDetails = [];
-        if (!empty($orderIds)) {
-            $allReturDetails = DB::table('retur_penjualan_details')
-                ->join('retur_penjualans', 'retur_penjualan_details.retur_penjualan_id', '=', 'retur_penjualans.id')
-                ->whereIn('retur_penjualans.order_id', $orderIds)
-                ->whereIn('retur_penjualans.status', ['draft', 'selesai'])
-                ->select('retur_penjualan_details.order_item_id', DB::raw('SUM(retur_penjualan_details.qty) as total_qty'))
-                ->groupBy('retur_penjualan_details.order_item_id')
-                ->pluck('total_qty', 'order_item_id')
-                ->toArray();
-        }
-        
-        // Group by internal product
-        $productData = [];
-        
-        if (!empty($orderIds)) {
-            // Process orders in chunks
-            foreach (array_chunk($orderIds, 100) as $chunk) {
-                $chunkOrders = Order::withoutGlobalScope('mainCategory')
-                    ->whereIn('id', $chunk)
-                    ->with(['orderItems' => function($query) {
-                        $query->with(['platformProduct.mappingBarang' => function($q) {
-                            $q->where('is_active', true)->with('product');
-                        }]);
-                    }])
-                    ->get();
-                
-                foreach ($chunkOrders as $order) {
-                    foreach ($order->orderItems as $orderItem) {
-                        if (!$orderItem->platformProduct || !$orderItem->platformProduct->mappingBarang || $orderItem->platformProduct->mappingBarang->isEmpty()) {
-                            continue;
-                        }
-                        
-                        // Get retur quantity
-                        $itemQtyReturIndividual = isset($allReturDetails[$orderItem->id]) 
-                            ? (float) $allReturDetails[$orderItem->id] 
-                            : 0.0;
-                        
-                        // Process each internal product in the mapping
-                        foreach ($orderItem->platformProduct->mappingBarang as $mapping) {
-                            if (!$mapping->product) continue;
-                            
-                            $productId = $mapping->product->id;
-                            $productName = $mapping->product->name;
-                            $productSku = $mapping->product->sku ?? '-';
-                            $mappingQty = (float) $mapping->quantity;
-                            
-                            // Get total package quantity for this platform product
-                            $totalPackageQty = $orderItem->platformProduct->mappingBarang->sum('quantity');
-                            
-                            // Calculate retur for this specific internal product
-                            $itemQtyRetur = $totalPackageQty > 0 ? ($itemQtyReturIndividual * $mappingQty) / $totalPackageQty : 0;
-                            
-                            // Calculate quantities
-                            $currentItemQty = (float) ($orderItem->quantity ?? 0);
-                            $originalQty = $currentItemQty + ($totalPackageQty > 0 ? $itemQtyReturIndividual / $totalPackageQty : 0);
-                            $remainingQty = max(0.0, $originalQty - ($totalPackageQty > 0 ? $itemQtyReturIndividual / $totalPackageQty : 0));
-                            
-                            // Calculate internal product quantity
-                            $internalQty = $remainingQty * $mappingQty;
-                            
-                            // Calculate value (proportional to this internal product)
-                            $itemPrice = (float) ($orderItem->price_after_discount ?? 0);
-                            // Value should be proportional: internal_qty * (price_per_platform_product / total_package_qty)
-                            $itemValue = $internalQty * ($itemPrice / max($totalPackageQty, 1));
-                            
-                            if ($internalQty > 0) {
-                                if (!isset($productData[$productId])) {
-                                    $productData[$productId] = [
-                                        'product_name' => $productName,
-                                        'product_sku' => $productSku,
-                                        'total_qty' => 0,
-                                        'total_value' => 0,
-                                        'order_count' => 0,
-                                        'order_ids' => []
-                                    ];
-                                }
-                                
-                                $productData[$productId]['total_qty'] += $internalQty;
-                                $productData[$productId]['total_value'] += $itemValue;
-                                
-                                // Count unique orders
-                                if (!in_array($order->id, $productData[$productId]['order_ids'])) {
-                                    $productData[$productId]['order_ids'][] = $order->id;
-                                    $productData[$productId]['order_count']++;
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                unset($chunkOrders);
-            }
-        }
-        
-        // Convert to collection for sorting and pagination
-        $productsCollection = collect($productData)->map(function($data, $productId) {
+
+        $orderProductTotals = $salesQuery
+            ->select('o.id as order_id', 'p.id as product_id', 'p.name as product_name', 'p.sku as product_sku')
+            ->selectRaw('SUM(GREATEST(0, oi.quantity) * mb.quantity) as total_qty')
+            ->selectRaw('SUM(GREATEST(0, oi.quantity) * mb.quantity * (COALESCE(oi.price_after_discount, 0) / GREATEST(pq.package_qty, 1))) as total_value')
+            ->groupBy('o.id', 'p.id', 'p.name', 'p.sku');
+
+        $productData = DB::query()
+            ->fromSub($orderProductTotals, 'order_product_totals')
+            ->select('product_id', 'product_name', 'product_sku')
+            ->selectRaw('COUNT(*) as order_count')
+            ->selectRaw('SUM(total_qty) as total_qty')
+            ->selectRaw('SUM(total_value) as total_value')
+            ->groupBy('product_id', 'product_name', 'product_sku')
+            ->get();
+
+        // Keep the original rounding and collection sorting behavior before pagination.
+        $productsCollection = $productData->map(function($data) {
             return (object)[
-                'product_id' => $productId,
-                'product_name' => $data['product_name'],
-                'product_sku' => $data['product_sku'],
-                'total_qty' => round($data['total_qty'], 0),
-                'total_value' => round($data['total_value'], 2),
-                'order_count' => $data['order_count']
+                'product_id' => $data->product_id,
+                'product_name' => $data->product_name,
+                'product_sku' => $data->product_sku ?? '-',
+                'total_qty' => round((float) $data->total_qty, 0),
+                'total_value' => round((float) $data->total_value, 2),
+                'order_count' => (int) $data->order_count
             ];
         });
         
@@ -616,19 +547,40 @@ class SalesAnalyticsController extends Controller
         // Get pagination parameters
         $perPage = 25;
         $page = $request->input('page', 1);
+        $hasPriceOrQtyFilter = ($request->has('min_price') && !empty($request->min_price)) ||
+                                ($request->has('max_price') && !empty($request->max_price)) ||
+                                ($request->has('min_qty') && !empty($request->min_qty)) ||
+                                ($request->has('max_qty') && !empty($request->max_qty));
+        $includeSummaryInPage = !$hasPriceOrQtyFilter;
         
         // Execute optimized SQL query untuk mendapatkan order IDs yang sudah difilter
         // excludeZeroQty = false: Mapped report menampilkan ALL order termasuk full retur
-        $sqlQuery = SalesDetailQuery::build($filters, $perPage, $page, false);
+        $sqlQuery = SalesDetailQuery::build($filters, $perPage, $page, false, $includeSummaryInPage);
         $orderResults = DB::select($sqlQuery);
         
         // Get order IDs dari hasil query
         $orderIds = collect($orderResults)->pluck('id')->toArray();
         
-        // Get count untuk pagination
-        $countQuery = SalesDetailQuery::buildCount($filters, false);
-        $countResult = DB::selectOne($countQuery);
-        $total = (int)($countResult->total ?? 0);
+        if ($includeSummaryInPage && !empty($orderResults)) {
+            $pageSummary = $orderResults[0];
+            $summaryResult = (object) [
+                'total_orders' => $pageSummary->report_total_orders,
+                'total_value' => $pageSummary->report_total_value,
+                'total_volume' => $pageSummary->report_total_volume,
+                'avg_order_value' => $pageSummary->report_avg_order_value,
+                'avg_order_volume' => $pageSummary->report_avg_order_volume,
+                'total_orders_all' => $pageSummary->report_total_orders_all,
+                'total_returns' => $pageSummary->report_total_returns,
+                'orders_with_returns' => $pageSummary->report_total_returns,
+            ];
+            $total = (int) $summaryResult->total_orders;
+        } else {
+            // Get count untuk pagination
+            $countQuery = SalesDetailQuery::buildCount($filters, false);
+            $countResult = DB::selectOne($countQuery);
+            $total = (int)($countResult->total ?? 0);
+            $summaryResult = null;
+        }
         
         // Eager load orders dengan relationships yang diperlukan untuk view (including nested product for internal mapping)
         $orders = collect();
@@ -656,7 +608,7 @@ class SalesAnalyticsController extends Controller
                 return $order;
             });
         }
-        
+
         // Create paginator manually
         $paginatedOrders = new \Illuminate\Pagination\LengthAwarePaginator(
             $orders,
@@ -669,14 +621,11 @@ class SalesAnalyticsController extends Controller
         // Get summary menggunakan SQL query (optimized)
         // excludeZeroQty = false: Mapped report menampilkan ALL order
         $summaryQuery = SalesDetailQuery::buildSummary($filters, false);
-        $summaryResult = DB::selectOne($summaryQuery);
+        if (!$summaryResult) {
+            $summaryResult = DB::selectOne($summaryQuery);
+        }
         
         // Calculate percentage shown (hanya affected oleh price/qty filters)
-        $hasPriceOrQtyFilter = ($request->has('min_price') && !empty($request->min_price)) || 
-                                ($request->has('max_price') && !empty($request->max_price)) || 
-                                ($request->has('min_qty') && !empty($request->min_qty)) || 
-                                ($request->has('max_qty') && !empty($request->max_qty));
-        
         // Untuk percentage, kita perlu menghitung total orders yang match date/platform filters (tanpa price/qty)
         $summaryWithoutPriceQtyFilters = $filters;
         $summaryWithoutPriceQtyFilters['min_price'] = null;
@@ -685,7 +634,11 @@ class SalesAnalyticsController extends Controller
         $summaryWithoutPriceQtyFilters['max_qty'] = null;
         
         $summaryQueryWithoutPriceQty = SalesDetailQuery::buildSummary($summaryWithoutPriceQtyFilters, false);
-        $summaryResultWithoutPriceQty = DB::selectOne($summaryQueryWithoutPriceQty);
+        $summaryResultWithoutPriceQty = $includeSummaryInPage
+            ? $summaryResult
+            : ($summaryQueryWithoutPriceQty === $summaryQuery
+            ? $summaryResult
+            : DB::selectOne($summaryQueryWithoutPriceQty));
         $totalOrdersByDatePlatform = (int)($summaryResultWithoutPriceQty->total_orders ?? 0);
         
         $percentageShown = $hasPriceOrQtyFilter && $totalOrdersByDatePlatform > 0
@@ -773,18 +726,39 @@ class SalesAnalyticsController extends Controller
         // Get pagination parameters
         $perPage = 25;
         $page = $request->input('page', 1);
+
+        $hasPriceOrQtyFilter = ($request->has('min_price') && !empty($request->min_price)) ||
+                                ($request->has('max_price') && !empty($request->max_price)) ||
+                                ($request->has('min_qty') && !empty($request->min_qty)) ||
+                                ($request->has('max_qty') && !empty($request->max_qty));
+        $includeSummaryInPage = !$hasPriceOrQtyFilter;
         
         // Execute optimized SQL query untuk mendapatkan order IDs yang sudah difilter
-        $sqlQuery = SalesDetailQuery::build($filters, $perPage, $page);
+        $sqlQuery = SalesDetailQuery::build($filters, $perPage, $page, true, $includeSummaryInPage);
         $orderResults = DB::select($sqlQuery);
         
         // Get order IDs dari hasil query
         $orderIds = collect($orderResults)->pluck('id')->toArray();
         
-        // Get count untuk pagination
-        $countQuery = SalesDetailQuery::buildCount($filters);
-        $countResult = DB::selectOne($countQuery);
-        $total = (int)($countResult->total ?? 0);
+        // The summary query aggregates the same grouped order set as buildCount(),
+        // so reuse its count for pagination instead of running a second full scan.
+        $summaryQuery = SalesDetailQuery::buildSummary($filters);
+        if ($includeSummaryInPage && !empty($orderResults)) {
+            $pageSummary = $orderResults[0];
+            $summaryResult = (object) [
+                'total_orders' => $pageSummary->report_total_orders,
+                'total_value' => $pageSummary->report_total_value,
+                'total_volume' => $pageSummary->report_total_volume,
+                'avg_order_value' => $pageSummary->report_avg_order_value,
+                'avg_order_volume' => $pageSummary->report_avg_order_volume,
+                'total_orders_all' => $pageSummary->report_total_orders_all,
+                'total_returns' => $pageSummary->report_total_returns,
+                'orders_with_returns' => $pageSummary->report_total_returns,
+            ];
+        } else {
+            $summaryResult = DB::selectOne($summaryQuery);
+        }
+        $total = (int)($summaryResult->total_orders ?? 0);
         
         // Eager load orders dengan relationships yang diperlukan untuk view
         $orders = collect();
@@ -812,6 +786,20 @@ class SalesAnalyticsController extends Controller
             });
         }
         
+        $pageOrderItemIds = $orders->flatMap(function($order) {
+            return $order->orderItems->pluck('id');
+        })->unique()->values();
+        $returQtyByOrderItem = collect();
+        if ($pageOrderItemIds->isNotEmpty()) {
+            $returQtyByOrderItem = DB::table('retur_penjualan_details as rpd')
+                ->join('retur_penjualans as rp', 'rp.id', '=', 'rpd.retur_penjualan_id')
+                ->whereIn('rpd.order_item_id', $pageOrderItemIds)
+                ->whereIn('rp.status', ['draft', 'selesai'])
+                ->selectRaw('rpd.order_item_id, SUM(rpd.qty) as total_qty')
+                ->groupBy('rpd.order_item_id')
+                ->pluck('total_qty', 'rpd.order_item_id');
+        }
+
         // Create paginator manually
         $paginatedOrders = new \Illuminate\Pagination\LengthAwarePaginator(
             $orders,
@@ -821,16 +809,7 @@ class SalesAnalyticsController extends Controller
             ['path' => $request->url(), 'query' => $request->query()]
         );
         
-        // Get summary menggunakan SQL query (optimized)
-        $summaryQuery = SalesDetailQuery::buildSummary($filters);
-        $summaryResult = DB::selectOne($summaryQuery);
-        
         // Calculate percentage shown (hanya affected oleh price/qty filters)
-        $hasPriceOrQtyFilter = ($request->has('min_price') && !empty($request->min_price)) || 
-                                ($request->has('max_price') && !empty($request->max_price)) || 
-                                ($request->has('min_qty') && !empty($request->min_qty)) || 
-                                ($request->has('max_qty') && !empty($request->max_qty));
-        
         // Untuk percentage, kita perlu menghitung total orders yang match date/platform filters (tanpa price/qty)
         $summaryWithoutPriceQtyFilters = $filters;
         $summaryWithoutPriceQtyFilters['min_price'] = null;
@@ -839,7 +818,11 @@ class SalesAnalyticsController extends Controller
         $summaryWithoutPriceQtyFilters['max_qty'] = null;
         
         $summaryQueryWithoutPriceQty = SalesDetailQuery::buildSummary($summaryWithoutPriceQtyFilters);
-        $summaryResultWithoutPriceQty = DB::selectOne($summaryQueryWithoutPriceQty);
+        $summaryResultWithoutPriceQty = $includeSummaryInPage
+            ? $summaryResult
+            : ($summaryQueryWithoutPriceQty === $summaryQuery
+            ? $summaryResult
+            : DB::selectOne($summaryQueryWithoutPriceQty));
         $totalOrdersByDatePlatform = (int)($summaryResultWithoutPriceQty->total_orders ?? 0);
         
         $percentageShown = $hasPriceOrQtyFilter && $totalOrdersByDatePlatform > 0
@@ -871,6 +854,7 @@ class SalesAnalyticsController extends Controller
         return view('analytics.sales_detail_report', [
             'orders' => $paginatedOrders,
             'platforms' => $platforms,
+            'returQtyByOrderItem' => $returQtyByOrderItem,
             'startDate' => $startDate,
             'endDate' => $endDate,
             'selectedPlatform' => $request->platform_id,
@@ -924,8 +908,8 @@ class SalesAnalyticsController extends Controller
             SELECT 
                 ft.order_id,
                 ft.saldo_masuk,
-                COALESCE(oi.total_nominal, 0) as total_nominal,
-                COALESCE(hpp.total_hpp, 0) as total_hpp,
+                COALESCE(order_summary.total_nominal, 0) as total_nominal,
+                COALESCE(order_summary.total_hpp, 0) as total_hpp,
                 ft.qty,
                 o.tanggal,
                 o.platform_id
@@ -941,14 +925,8 @@ class SalesAnalyticsController extends Controller
             INNER JOIN orders o ON ft.order_id = o.id
             LEFT JOIN (
                 SELECT 
-                    order_id,
-                    SUM(price_after_discount * quantity) as total_nominal
-                FROM order_items
-                GROUP BY order_id
-            ) as oi ON ft.order_id = oi.order_id
-            LEFT JOIN (
-                SELECT 
                     oi.order_id,
+                    SUM(oi.price_after_discount * oi.quantity) as total_nominal,
                     SUM(
                         CASE 
                             WHEN oi.warehouse_stock_id IS NOT NULL 
@@ -963,10 +941,10 @@ class SalesAnalyticsController extends Controller
                 LEFT JOIN warehouse_stock ws ON oi.warehouse_stock_id = ws.id
                 LEFT JOIN penerimaan_detail pd ON ws.penerimaan_detail_id = pd.id
                 GROUP BY oi.order_id
-            ) as hpp ON ft.order_id = hpp.order_id
+            ) as order_summary ON ft.order_id = order_summary.order_id
             WHERE o.tanggal BETWEEN ? AND ?
         ";
-        
+
         $params = [$startDate, $endDate];
         
         // Apply platform filter if set
@@ -983,21 +961,50 @@ class SalesAnalyticsController extends Controller
             $params = array_merge($params, $orderIdsWithReturn);
         }
         
-        // Main aggregate query: Group by day of week
+        // Aggregate by day and platform so the daily, overall, and platform summaries
+        // can all be derived from one pass over the financial rows.
         $aggregateQuery = "
             SELECT 
                 DAYOFWEEK(tanggal) as day_number,
+                platform_id,
                 SUM(saldo_masuk) as total_value,
                 SUM(total_nominal) as total_nominal,
                 SUM(total_hpp) as total_hpp,
                 SUM(qty) as total_volume,
                 COUNT(DISTINCT order_id) as order_count
             FROM ($financialTransactionsQuery) as transactions
-            GROUP BY DAYOFWEEK(tanggal)
+            GROUP BY DAYOFWEEK(tanggal), platform_id
         ";
-        
-        // Execute the aggregate query
         $dayOfWeekResults = DB::select($aggregateQuery, $params);
+        $platformTotals = [];
+        $totalSummary = [
+            'total_value' => 0,
+            'total_nominal' => 0,
+            'total_hpp' => 0,
+            'total_volume' => 0,
+            'total_orders' => 0,
+        ];
+        foreach ($dayOfWeekResults as $result) {
+            $platformId = $result->platform_id;
+            if (!isset($platformTotals[$platformId])) {
+                $platformTotals[$platformId] = [
+                    'total_value' => 0,
+                    'total_nominal' => 0,
+                    'total_hpp' => 0,
+                    'total_volume' => 0,
+                    'order_count' => 0,
+                ];
+            }
+
+            foreach (['total_value', 'total_nominal', 'total_hpp', 'total_volume'] as $metric) {
+                $value = (float) ($result->{$metric} ?? 0);
+                $platformTotals[$platformId][$metric] += $value;
+                $totalSummary[$metric] += $value;
+            }
+            $platformTotals[$platformId]['order_count'] += (int) $result->order_count;
+            $totalSummary['total_orders'] += (int) $result->order_count;
+        }
+        $totalSummary = (object) $totalSummary;
         
         // Initialize day of week data structure
         // MySQL DAYOFWEEK: 1=Sunday, 2=Monday, 3=Tuesday, 4=Wednesday, 5=Thursday, 6=Friday, 7=Saturday
@@ -1029,11 +1036,11 @@ class SalesAnalyticsController extends Controller
         foreach ($dayOfWeekResults as $result) {
             $dayNum = (int)$result->day_number;
             if (isset($dayOfWeekData[$dayNum])) {
-                $dayOfWeekData[$dayNum]['total_value'] = (float)$result->total_value;
-                $dayOfWeekData[$dayNum]['total_nominal'] = (float)($result->total_nominal ?? 0);
-                $dayOfWeekData[$dayNum]['total_hpp'] = (float)($result->total_hpp ?? 0);
-                $dayOfWeekData[$dayNum]['total_volume'] = (float)$result->total_volume;
-                $dayOfWeekData[$dayNum]['order_count'] = (int)$result->order_count;
+                $dayOfWeekData[$dayNum]['total_value'] += (float)$result->total_value;
+                $dayOfWeekData[$dayNum]['total_nominal'] += (float)($result->total_nominal ?? 0);
+                $dayOfWeekData[$dayNum]['total_hpp'] += (float)($result->total_hpp ?? 0);
+                $dayOfWeekData[$dayNum]['total_volume'] += (float)$result->total_volume;
+                $dayOfWeekData[$dayNum]['order_count'] += (int)$result->order_count;
             }
         }
         
@@ -1082,18 +1089,6 @@ class SalesAnalyticsController extends Controller
             ]);
         }
         
-        // Calculate total summary using aggregate query
-        $totalSummaryQuery = "
-            SELECT 
-                SUM(saldo_masuk) as total_value,
-                SUM(total_nominal) as total_nominal,
-                SUM(total_hpp) as total_hpp,
-                SUM(qty) as total_volume,
-                COUNT(DISTINCT order_id) as total_orders
-            FROM ($financialTransactionsQuery) as transactions
-        ";
-        
-        $totalSummary = DB::selectOne($totalSummaryQuery, $params);
         $totalValue = (float)($totalSummary->total_value ?? 0);
         $totalNominal = (float)($totalSummary->total_nominal ?? 0);
         $totalHpp = (float)($totalSummary->total_hpp ?? 0);
@@ -1107,13 +1102,8 @@ class SalesAnalyticsController extends Controller
         }
         $totalAllOrders = $totalAllOrdersQuery->count();
         
-        // Count orders with financial transactions (filtered)
-        $totalFilteredOrdersQuery = "
-            SELECT COUNT(DISTINCT order_id) as total
-            FROM ($financialTransactionsQuery) as transactions
-        ";
-        $totalFilteredResult = DB::selectOne($totalFilteredOrdersQuery, $params);
-        $totalFilteredOrders = (int)($totalFilteredResult->total ?? 0);
+        // The filtered transaction count is identical to totalSummary's distinct order count.
+        $totalFilteredOrders = $totalOrders;
         
         $totalReturns = count($orderIdsWithReturn);
         
@@ -1169,66 +1159,20 @@ class SalesAnalyticsController extends Controller
             6 => 'Sabtu'
         ];
         
-        // Prepare platform summary data using aggregate query
-        $platformSummary = [];
-        if ($request->filled('platform_id')) {
-            $selectedPlatform = $platforms->where('id', $request->platform_id)->first();
-            if ($selectedPlatform) {
-                $platformSummaryQuery = "
-                    SELECT 
-                        COUNT(DISTINCT order_id) as order_count,
-                        SUM(saldo_masuk) as total_value,
-                        SUM(total_nominal) as total_nominal,
-                        SUM(total_hpp) as total_hpp,
-                        SUM(qty) as total_volume
-                    FROM ($financialTransactionsQuery) as transactions
-                    WHERE platform_id = ?
-                ";
-                $platformParams = $params;
-                $platformParams[] = $selectedPlatform->id;
-                $platformResult = DB::selectOne($platformSummaryQuery, $platformParams);
-                
-                $platformSummary = collect([[
-                    'platform' => $selectedPlatform->name,
-                    'order_count' => (int)($platformResult->order_count ?? 0),
-                    'total_value' => (float)($platformResult->total_value ?? 0),
-                    'total_nominal' => (float)($platformResult->total_nominal ?? 0),
-                    'total_hpp' => (float)($platformResult->total_hpp ?? 0),
-                    'total_gross_profit' => (float)($platformResult->total_value ?? 0) - (float)($platformResult->total_hpp ?? 0),
-                    'total_volume' => (float)($platformResult->total_volume ?? 0)
-                ]]);
-            }
-        } else {
-            // Group by platform for all platforms using aggregate query
-            // The financialTransactionsQuery already includes platform_id in SELECT
-            $platformSummaryQuery = "
-                SELECT 
-                    platform_id,
-                    COUNT(DISTINCT order_id) as order_count,
-                    SUM(saldo_masuk) as total_value,
-                    SUM(total_nominal) as total_nominal,
-                    SUM(total_hpp) as total_hpp,
-                    SUM(qty) as total_volume
-                FROM ($financialTransactionsQuery) as transactions
-                GROUP BY platform_id
-            ";
-            $platformResults = DB::select($platformSummaryQuery, $params);
-            
-            $platformSummary = collect($platformResults)->map(function($result) use ($platforms) {
-                $platform = $platforms->where('id', $result->platform_id)->first();
-                $totalValue = (float)$result->total_value;
-                $totalHpp = (float)($result->total_hpp ?? 0);
-                return [
-                    'platform' => $platform ? $platform->name : 'Unknown',
-                    'order_count' => (int)$result->order_count,
-                    'total_value' => $totalValue,
-                    'total_nominal' => (float)($result->total_nominal ?? 0),
-                    'total_hpp' => $totalHpp,
-                    'total_gross_profit' => $totalValue - $totalHpp,
-                    'total_volume' => (float)$result->total_volume
-                ];
-            })->values();
-        }
+        $platformSummary = collect($platformTotals)->map(function($totals, $platformId) use ($platforms) {
+            $platform = $platforms->where('id', $platformId)->first();
+            $totalValue = (float) $totals['total_value'];
+            $totalHpp = (float) $totals['total_hpp'];
+            return [
+                'platform' => $platform ? $platform->name : 'Unknown',
+                'order_count' => (int) $totals['order_count'],
+                'total_value' => $totalValue,
+                'total_nominal' => (float) $totals['total_nominal'],
+                'total_hpp' => $totalHpp,
+                'total_gross_profit' => $totalValue - $totalHpp,
+                'total_volume' => (float) $totals['total_volume'],
+            ];
+        })->values();
         
         // Add information about filtered vs total orders
         $summary['total_all_orders'] = $totalAllOrders;
@@ -1289,8 +1233,8 @@ class SalesAnalyticsController extends Controller
             SELECT 
                 ft.order_id,
                 ft.saldo_masuk,
-                COALESCE(oi.total_nominal, 0) as total_nominal,
-                COALESCE(hpp.total_hpp, 0) as total_hpp,
+                COALESCE(order_summary.total_nominal, 0) as total_nominal,
+                COALESCE(order_summary.total_hpp, 0) as total_hpp,
                 ft.qty,
                 o.tanggal,
                 DAY(o.tanggal) as date_number,
@@ -1307,14 +1251,8 @@ class SalesAnalyticsController extends Controller
             INNER JOIN orders o ON ft.order_id = o.id
             LEFT JOIN (
                 SELECT 
-                    order_id,
-                    SUM(price_after_discount * quantity) as total_nominal
-                FROM order_items
-                GROUP BY order_id
-            ) as oi ON ft.order_id = oi.order_id
-            LEFT JOIN (
-                SELECT 
                     oi.order_id,
+                    SUM(oi.price_after_discount * oi.quantity) as total_nominal,
                     SUM(
                         CASE 
                             WHEN oi.warehouse_stock_id IS NOT NULL 
@@ -1329,38 +1267,109 @@ class SalesAnalyticsController extends Controller
                 LEFT JOIN warehouse_stock ws ON oi.warehouse_stock_id = ws.id
                 LEFT JOIN penerimaan_detail pd ON ws.penerimaan_detail_id = pd.id
                 GROUP BY oi.order_id
-            ) as hpp ON ft.order_id = hpp.order_id
+            ) as order_summary ON ft.order_id = order_summary.order_id
             WHERE o.tanggal BETWEEN ? AND ?
         ";
-        
-        $params = [$startDate, $endDate];
-        
+
         // Apply platform filter if set
         $selectedPlatform = null;
         if ($request->filled('platform_id') && $request->input('platform_id') !== 'all') {
             $selectedPlatform = $request->input('platform_id');
             $financialTransactionsQuery .= " AND o.platform_id = ?";
+        }
+
+        $params = [$startDate, $endDate];
+        if ($selectedPlatform) {
             $params[] = $selectedPlatform;
         }
         
-        // Query 1: Group by date number (1-31) - Aggregated by DAY(tanggal)
-        $dateNumberQuery = "
+        // The monthly/day grouping contains the same figures needed by the
+        // day-of-month summary, so read it once and roll up by day in PHP.
+        $monthlyDateNumberQuery = "
             SELECT 
-                date_number,
+                DATE_FORMAT(tanggal, '%Y-%m') as month_key,
+                YEAR(tanggal) as year,
+                MONTH(tanggal) as month,
+                DAY(tanggal) as date_number,
+                platform_id,
                 SUM(saldo_masuk) as total_value,
                 SUM(total_nominal) as total_nominal,
                 SUM(total_hpp) as total_hpp,
                 SUM(qty) as total_volume,
                 COUNT(DISTINCT order_id) as order_count
             FROM ($financialTransactionsQuery) as transactions
-            GROUP BY date_number
-            ORDER BY date_number
+            GROUP BY DATE_FORMAT(tanggal, '%Y-%m'), YEAR(tanggal), MONTH(tanggal), DAY(tanggal), platform_id
+            ORDER BY year, month, date_number, platform_id
         ";
-        
-        $dateNumberResults = DB::select($dateNumberQuery, $params);
+
+        $monthlyParams = $params;
+        $monthlyDateNumberResults = DB::select($monthlyDateNumberQuery, $monthlyParams);
+        $dateNumberTotals = [];
+        $platformTotals = [];
+        foreach ($monthlyDateNumberResults as $result) {
+            $dateNumber = (int) $result->date_number;
+            if (!isset($dateNumberTotals[$dateNumber])) {
+                $dateNumberTotals[$dateNumber] = [
+                    'total_value' => 0,
+                    'total_nominal' => 0,
+                    'total_hpp' => 0,
+                    'total_volume' => 0,
+                    'order_count' => 0,
+                ];
+            }
+
+            $dateNumberTotals[$dateNumber]['total_value'] += (float) $result->total_value;
+            $dateNumberTotals[$dateNumber]['total_nominal'] += (float) ($result->total_nominal ?? 0);
+            $dateNumberTotals[$dateNumber]['total_hpp'] += (float) ($result->total_hpp ?? 0);
+            $dateNumberTotals[$dateNumber]['total_volume'] += (float) $result->total_volume;
+            $dateNumberTotals[$dateNumber]['order_count'] += (int) $result->order_count;
+
+            $platformId = $result->platform_id;
+            if (!isset($platformTotals[$platformId])) {
+                $platformTotals[$platformId] = [
+                    'total_value' => 0,
+                    'total_nominal' => 0,
+                    'total_hpp' => 0,
+                    'total_volume' => 0,
+                    'order_count' => 0,
+                ];
+            }
+            $platformTotals[$platformId]['total_value'] += (float) $result->total_value;
+            $platformTotals[$platformId]['total_nominal'] += (float) ($result->total_nominal ?? 0);
+            $platformTotals[$platformId]['total_hpp'] += (float) ($result->total_hpp ?? 0);
+            $platformTotals[$platformId]['total_volume'] += (float) $result->total_volume;
+            $platformTotals[$platformId]['order_count'] += (int) $result->order_count;
+        }
+
+        ksort($platformTotals);
+        $platformSummary = collect($platformTotals)->map(function ($totals, $platformId) use ($platforms) {
+            $platform = $platforms->where('id', $platformId)->first();
+            $totalValue = $totals['total_value'];
+            $totalHpp = $totals['total_hpp'];
+
+            return [
+                'platform' => $platform ? $platform->name : 'Unknown',
+                'order_count' => $totals['order_count'],
+                'total_value' => $totalValue,
+                'total_nominal' => $totals['total_nominal'],
+                'total_hpp' => $totalHpp,
+                'total_gross_profit' => $totalValue - $totalHpp,
+                'total_volume' => $totals['total_volume'],
+            ];
+        });
+
+        $dateNumberResults = collect($dateNumberTotals)->map(function ($totals, $dateNumber) {
+            return (object) array_merge(['date_number' => $dateNumber], $totals);
+        })->values()->all();
         
         // Create complete date number data (1-31, including dates with zero sales)
         $completeDateNumberSummary = [];
+        $totalValue = 0;
+        $totalNominal = 0;
+        $totalHpp = 0;
+        $totalVolume = 0;
+        $totalOrders = 0;
+
         for ($i = 1; $i <= 31; $i++) {
             $dateKey = sprintf('%02d', $i);
             $completeDateNumberSummary[$dateKey] = [
@@ -1376,6 +1385,12 @@ class SalesAnalyticsController extends Controller
         // Populate with actual data from query results (format date_number ke '01'-'31')
         foreach ($dateNumberResults as $result) {
             $dateKey = sprintf('%02d', (int)$result->date_number);
+            $totalValue += (float) ($result->total_value ?? 0);
+            $totalNominal += (float) ($result->total_nominal ?? 0);
+            $totalHpp += (float) ($result->total_hpp ?? 0);
+            $totalVolume += (float) ($result->total_volume ?? 0);
+            $totalOrders += (int) ($result->order_count ?? 0);
+
             $completeDateNumberSummary[$dateKey] = [
                 'date_number' => $dateKey,
                 'order_count' => (int)$result->order_count,
@@ -1386,29 +1401,12 @@ class SalesAnalyticsController extends Controller
             ];
         }
         
-        // Query 2: Total summary (all aggregated data)
-        $totalSummaryQuery = "
-            SELECT 
-                SUM(saldo_masuk) as total_value,
-                SUM(total_nominal) as total_nominal,
-                SUM(total_hpp) as total_hpp,
-                SUM(qty) as total_volume,
-                COUNT(DISTINCT order_id) as total_orders
-            FROM ($financialTransactionsQuery) as transactions
-        ";
-        
-        $totalSummary = DB::selectOne($totalSummaryQuery, $params);
-        $totalValue = (float)($totalSummary->total_value ?? 0);
-        $totalNominal = (float)($totalSummary->total_nominal ?? 0);
-        $totalHpp = (float)($totalSummary->total_hpp ?? 0);
-        $totalVolume = (float)($totalSummary->total_volume ?? 0);
-        $totalOrders = (int)($totalSummary->total_orders ?? 0);
-        
         // Query 3: Count total all orders per date number (before filtering by financial transactions)
         // This will show all orders including those without financial transactions
         $allOrdersByDateQuery = "
             SELECT 
-                DAY(tanggal) as date_number,
+                DATE(tanggal) as full_date,
+                MAX(DAY(tanggal)) as date_number,
                 COUNT(*) as total_all_orders_count
             FROM orders
             WHERE tanggal BETWEEN ? AND ?
@@ -1419,177 +1417,43 @@ class SalesAnalyticsController extends Controller
             $allOrdersByDateQuery .= " AND platform_id = ?";
             $allOrdersParams[] = $selectedPlatform;
         }
-        $allOrdersByDateQuery .= " GROUP BY DAY(tanggal)";
+        $allOrdersByDateQuery .= " GROUP BY DATE(tanggal) ORDER BY DATE(tanggal)";
         
         $allOrdersByDateResults = DB::select($allOrdersByDateQuery, $allOrdersParams);
         
         // Create all orders count by date for comparison
         $allOrdersByDate = [];
+        $date31Info = [];
         foreach ($allOrdersByDateResults as $result) {
             $dateKey = sprintf('%02d', (int)$result->date_number);
-            $allOrdersByDate[$dateKey] = (int)$result->total_all_orders_count;
+            $allOrdersByDate[$dateKey] = ($allOrdersByDate[$dateKey] ?? 0) + (int)$result->total_all_orders_count;
+            if ((int) $result->date_number === 31) {
+                $date31Info[] = [
+                    'full_date' => $result->full_date,
+                    'order_count' => (int) $result->total_all_orders_count,
+                ];
+            }
         }
         
-        // Query 4: Count total all orders (before filtering by financial transactions)
-        $totalAllOrdersQuery = Order::whereBetween('tanggal', [$startDate, $endDate]);
-        if ($selectedPlatform) {
-            $totalAllOrdersQuery->where('platform_id', $selectedPlatform);
-        }
-        $totalAllOrders = $totalAllOrdersQuery->count();
+        // The grouped by-date order counts cover every order in the selected scope.
+        $totalAllOrders = array_sum($allOrdersByDate);
         
-        // Debug: Check if there are orders on dates 5 and 31 without financial transactions
-        // This will help identify the issue
-        $debugQuery = "
-            SELECT 
-                DAY(o.tanggal) as date_number,
-                COUNT(DISTINCT o.id) as order_count,
-                SUBSTRING_INDEX(GROUP_CONCAT(DISTINCT o.id ORDER BY o.id), ',', 10) as sample_order_ids,
-                SUBSTRING_INDEX(GROUP_CONCAT(DISTINCT DATE(o.tanggal) ORDER BY o.tanggal), ',', 5) as sample_dates
-            FROM orders o
-            LEFT JOIN (
-                SELECT DISTINCT order_id 
-                FROM (
-                    SELECT order_id FROM shopee_financial_transactions WHERE saldo_masuk > 0
-                    UNION
-                    SELECT order_id FROM shopee2_financial_transactions WHERE saldo_masuk > 0
-                    UNION
-                    SELECT order_id FROM tiktok_financial_transactions WHERE saldo_masuk > 0
-                    UNION
-                    SELECT order_id FROM tiktok2_financial_transactions WHERE saldo_masuk > 0
-                ) as all_ft
-            ) as ft ON o.id = ft.order_id
-            WHERE o.tanggal BETWEEN ? AND ?
-            AND ft.order_id IS NULL
-        ";
-        
-        $debugParams = [$startDate, $endDate];
-        if ($selectedPlatform) {
-            $debugQuery .= " AND o.platform_id = ?";
-            $debugParams[] = $selectedPlatform;
-        }
-        $debugQuery .= " AND DAY(o.tanggal) IN (5, 31)";
-        $debugQuery .= " GROUP BY DAY(o.tanggal)";
-        
-        $debugResults = DB::select($debugQuery, $debugParams);
-        
-        // Also check: Are there any orders on date 31 at all in the period?
-        $checkDate31Query = "
-            SELECT 
-                DATE(tanggal) as full_date,
-                COUNT(*) as order_count,
-                SUBSTRING_INDEX(GROUP_CONCAT(id ORDER BY id), ',', 10) as sample_order_ids
-            FROM orders
-            WHERE tanggal BETWEEN ? AND ?
-            AND DAY(tanggal) = 31
-        ";
-        
-        $checkDate31Params = [$startDate, $endDate];
-        if ($selectedPlatform) {
-            $checkDate31Query .= " AND platform_id = ?";
-            $checkDate31Params[] = $selectedPlatform;
-        }
-        $checkDate31Query .= " GROUP BY DATE(tanggal) ORDER BY DATE(tanggal)";
-        
-        $date31Results = DB::select($checkDate31Query, $checkDate31Params);
-        
-        // Add debug info to summary for troubleshooting
+        // The report aggregation counts distinct orders with a positive financial
+        // transaction; subtract it from all orders to get the same warning counts.
         $debugInfo = [];
-        foreach ($debugResults as $debug) {
-            $dateKey = sprintf('%02d', (int)$debug->date_number);
-            $debugInfo[$dateKey] = [
-                'order_count' => (int)$debug->order_count,
-                'sample_order_ids' => $debug->sample_order_ids ?? '',
-                'sample_dates' => $debug->sample_dates ?? '',
-            ];
-        }
-        
-        // Special handling for date 31: Check if date 31 exists in the date range
-        $date31Info = [];
-        foreach ($date31Results as $result) {
-            $date31Info[] = [
-                'full_date' => $result->full_date,
-                'order_count' => (int)$result->order_count,
-                'sample_order_ids' => $result->sample_order_ids ?? '',
-            ];
+        foreach ([5, 31] as $dateNumber) {
+            $dateKey = sprintf('%02d', $dateNumber);
+            $ordersWithoutTransactions = ($allOrdersByDate[$dateKey] ?? 0)
+                - ($dateNumberTotals[$dateNumber]['order_count'] ?? 0);
+            if ($ordersWithoutTransactions > 0) {
+                $debugInfo[$dateKey] = ['order_count' => $ordersWithoutTransactions];
+            }
         }
         
         // Add date 31 specific info to debugInfo
         if (!empty($date31Info)) {
             $debugInfo['31_details'] = $date31Info;
         }
-        
-        // Query 5: Platform summary
-        $platformSummaryQuery = "
-            SELECT 
-                o.platform_id,
-                SUM(ft.saldo_masuk) as total_value,
-                SUM(COALESCE(oi.total_nominal, 0)) as total_nominal,
-                SUM(COALESCE(hpp.total_hpp, 0)) as total_hpp,
-                SUM(ft.qty) as total_volume,
-                COUNT(DISTINCT ft.order_id) as order_count
-            FROM (
-                SELECT order_id, saldo_masuk, COALESCE(qty, 0) as qty FROM shopee_financial_transactions WHERE saldo_masuk > 0
-                UNION ALL
-                SELECT order_id, saldo_masuk, 0 as qty FROM shopee2_financial_transactions WHERE saldo_masuk > 0
-                UNION ALL
-                SELECT order_id, saldo_masuk, COALESCE(qty, 0) as qty FROM tiktok_financial_transactions WHERE saldo_masuk > 0
-                UNION ALL
-                SELECT order_id, saldo_masuk, 0 as qty FROM tiktok2_financial_transactions WHERE saldo_masuk > 0
-            ) as ft
-            INNER JOIN orders o ON ft.order_id = o.id
-            LEFT JOIN (
-                SELECT 
-                    order_id,
-                    SUM(price_after_discount * quantity) as total_nominal
-                FROM order_items
-                GROUP BY order_id
-            ) as oi ON ft.order_id = oi.order_id
-            LEFT JOIN (
-                SELECT 
-                    oi.order_id,
-                    SUM(
-                        CASE 
-                            WHEN oi.warehouse_stock_id IS NOT NULL 
-                                AND ws.id IS NOT NULL 
-                                AND pd.id IS NOT NULL 
-                                AND pd.qty > 0 
-                            THEN (pd.subtotal / pd.qty) * oi.quantity
-                            ELSE 0
-                        END
-                    ) as total_hpp
-                FROM order_items oi
-                LEFT JOIN warehouse_stock ws ON oi.warehouse_stock_id = ws.id
-                LEFT JOIN penerimaan_detail pd ON ws.penerimaan_detail_id = pd.id
-                GROUP BY oi.order_id
-            ) as hpp ON ft.order_id = hpp.order_id
-            WHERE o.tanggal BETWEEN ? AND ?
-        ";
-        
-        $platformParams = [$startDate, $endDate];
-        if ($selectedPlatform) {
-            $platformSummaryQuery .= " AND o.platform_id = ?";
-            $platformParams[] = $selectedPlatform;
-        }
-        
-        $platformSummaryQuery .= " GROUP BY o.platform_id";
-        
-        $platformResults = DB::select($platformSummaryQuery, $platformParams);
-        
-        // Map platform results with platform names
-        $platformSummary = collect($platformResults)->map(function($result) use ($platforms) {
-            $platform = $platforms->where('id', $result->platform_id)->first();
-            $totalValue = (float)$result->total_value;
-            $totalHpp = (float)($result->total_hpp ?? 0);
-            return [
-                'platform' => $platform ? $platform->name : 'Unknown',
-                'order_count' => (int)$result->order_count,
-                'total_value' => $totalValue,
-                'total_nominal' => (float)($result->total_nominal ?? 0),
-                'total_hpp' => $totalHpp,
-                'total_gross_profit' => $totalValue - $totalHpp,
-                'total_volume' => (float)$result->total_volume,
-            ];
-        });
         
         // Calculate summary metrics
         $summary = [
@@ -1607,27 +1471,6 @@ class SalesAnalyticsController extends Controller
                 ? round(($totalOrders / $totalAllOrders) * 100, 1) 
                 : 0,
         ];
-        
-        // Query 6: Group by month and date number for monthly breakdown
-        // Use the same financialTransactionsQuery structure for consistency
-        $monthlyDateNumberQuery = "
-            SELECT 
-                DATE_FORMAT(tanggal, '%Y-%m') as month_key,
-                YEAR(tanggal) as year,
-                MONTH(tanggal) as month,
-                DAY(tanggal) as date_number,
-                SUM(saldo_masuk) as total_value,
-                SUM(total_nominal) as total_nominal,
-                SUM(total_hpp) as total_hpp,
-                SUM(qty) as total_volume,
-                COUNT(DISTINCT order_id) as order_count
-            FROM ($financialTransactionsQuery) as transactions
-            GROUP BY DATE_FORMAT(tanggal, '%Y-%m'), YEAR(tanggal), MONTH(tanggal), DAY(tanggal)
-            ORDER BY year, month, date_number
-        ";
-        
-        $monthlyParams = $params;
-        $monthlyDateNumberResults = DB::select($monthlyDateNumberQuery, $monthlyParams);
         
         // Group data by month
         $monthlyData = [];
@@ -1699,14 +1542,13 @@ class SalesAnalyticsController extends Controller
             $dateKey = sprintf('%02d', (int)$result->date_number);
             
             if (isset($monthlyData[$monthKey]['date_data'][$dateKey])) {
-                $monthlyData[$monthKey]['date_data'][$dateKey] = [
-                    'date_number' => $dateKey,
-                    'order_count' => (int)$result->order_count,
-                    'total_value' => (float)$result->total_value,
-                    'total_nominal' => (float)($result->total_nominal ?? 0),
-                    'total_hpp' => (float)($result->total_hpp ?? 0),
-                    'total_volume' => (float)$result->total_volume,
-                ];
+                $dateData = &$monthlyData[$monthKey]['date_data'][$dateKey];
+                $dateData['order_count'] += (int)$result->order_count;
+                $dateData['total_value'] += (float)$result->total_value;
+                $dateData['total_nominal'] += (float)($result->total_nominal ?? 0);
+                $dateData['total_hpp'] += (float)($result->total_hpp ?? 0);
+                $dateData['total_volume'] += (float)$result->total_volume;
+                unset($dateData);
                 
                 // Update month summary
                 $monthlyData[$monthKey]['summary']['total_orders'] += (int)$result->order_count;
@@ -2396,24 +2238,30 @@ class SalesAnalyticsController extends Controller
         
         // Build the query for orders with optimized loading
         $query = Order::with([
-            'platform', 
-            'orderItems.warehouseStock.penerimaanDetail',
+            'orderItems:id,order_id,quantity,price_after_discount,warehouse_stock_id',
+            'orderItems.warehouseStock:id,penerimaan_detail_id',
+            'orderItems.warehouseStock.penerimaanDetail:id,harga_hpp,diskon_persen_1,diskon_persen_2,diskon_persen_3,diskon_persen_4,diskon_persen_5,diskon_nominal_1,diskon_nominal_2,diskon_nominal_3,diskon_nominal_4,diskon_nominal_5',
             'shopeeFinancialTransactions' => function($q) {
+                $q->select(['id', 'order_id', 'saldo_masuk', 'qty']);
                 $q->where('saldo_masuk', '>', 0);
             },
             'shopee2FinancialTransactions' => function($q) {
+                $q->select(['id', 'order_id', 'saldo_masuk']);
                 $q->where('saldo_masuk', '>', 0);
             },
             'tiktokFinancialTransactions' => function($q) {
+                $q->select(['id', 'order_id', 'saldo_masuk', 'qty']);
                 $q->where('saldo_masuk', '>', 0);
             },
             'tiktok2FinancialTransactions' => function($q) {
+                $q->select(['id', 'order_id', 'saldo_masuk']);
                 $q->where('saldo_masuk', '>', 0);
             },
         ]);
         
         // Apply date filter
         $query->whereBetween('tanggal', [$startDate, $endDate]);
+        $query->select(['id', 'tanggal', 'platform_id']);
         
         // Apply platform filter if set
         $selectedPlatform = null;
@@ -2422,226 +2270,183 @@ class SalesAnalyticsController extends Controller
             $query->where('platform_id', $selectedPlatform);
         }
         
-        // Use chunking for large datasets to prevent memory issues
-        $allOrders = collect();
-        $query->chunk(1000, function($orders) use (&$allOrders) {
-            $allOrders = $allOrders->merge($orders);
-        });
-        
-        // Filter orders to only include those with valid financial transactions (having saldo_masuk)
-        $orders = $allOrders->filter(function($order) {
-            $hasValidTransaction = false;
-            
-            // Check if order has any financial transactions with saldo_masuk
-            if ($order->shopeeFinancialTransactions->where('saldo_masuk', '>', 0)->count() > 0) {
-                $hasValidTransaction = true;
-            } elseif ($order->tiktokFinancialTransactions->where('saldo_masuk', '>', 0)->count() > 0) {
-                $hasValidTransaction = true;
-            }
-            
-            return $hasValidTransaction;
-        });
-        
-        // Helper function to calculate HPP from penerimaan detail
+        // Calculate HPP using the same discount sequence as the existing report.
         $calculateHpp = function($penerimaanDetail) {
             if (!$penerimaanDetail) {
                 return 0;
             }
-            
-            $hppAsli = $penerimaanDetail->harga_hpp ?? 0;
-            $hppSetelahDiskon = $hppAsli;
-            
-            // Apply percentage discounts in sequence
+
+            $hppAfterDiscount = $penerimaanDetail->harga_hpp ?? 0;
             for ($i = 1; $i <= 5; $i++) {
-                $diskonPersen = $penerimaanDetail->{"diskon_persen_{$i}"} ?? 0;
-                if ($diskonPersen > 0) {
-                    $hppSetelahDiskon -= ($hppSetelahDiskon * $diskonPersen / 100);
+                $discountPercent = $penerimaanDetail->{"diskon_persen_{$i}"} ?? 0;
+                if ($discountPercent > 0) {
+                    $hppAfterDiscount -= ($hppAfterDiscount * $discountPercent / 100);
                 }
             }
-            
-            // Apply nominal discounts
             for ($i = 1; $i <= 5; $i++) {
-                $diskonNominal = $penerimaanDetail->{"diskon_nominal_{$i}"} ?? 0;
-                $hppSetelahDiskon -= $diskonNominal;
+                $hppAfterDiscount -= ($penerimaanDetail->{"diskon_nominal_{$i}"} ?? 0);
             }
-            
-            // Ensure price doesn't go negative
-            return max(0, $hppSetelahDiskon);
+
+            return max(0, $hppAfterDiscount);
         };
-        
-        // Group orders by year-month and calculate monthly totals
-        $monthlySummary = $orders->groupBy(function($order) {
-            return Carbon::parse($order->tanggal)->format('Y-m');
-        })->map(function($monthOrders, $yearMonth) use ($calculateHpp) {
-            // Calculate total value from financial transactions
-            $totalValue = 0;
-            $totalNominal = 0;
-            $totalVolume = 0;
-            $totalHpp = 0;
-            
-            foreach ($monthOrders as $order) {
-                // Calculate nominal and HPP from order_items
-                foreach ($order->orderItems as $item) {
-                    $totalNominal += $item->price_after_discount * $item->quantity;
-                    
-                    // Calculate HPP for this item
-                    if ($item->warehouseStock && $item->warehouseStock->penerimaanDetail) {
-                        $hppPerUnit = $calculateHpp($item->warehouseStock->penerimaanDetail);
-                        $totalHpp += $hppPerUnit * $item->quantity;
-                    }
-                }
-                
-                // Process Shopee transactions
-                foreach ($order->shopeeFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                    $totalValue += $transaction->saldo_masuk;
-                    $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-                }
-                
-                // Process TikTok transactions
-                foreach ($order->tiktokFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                    $totalValue += $transaction->saldo_masuk;
-                    $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-                }
-            }
-            
-            $totalGrossProfit = $totalValue - $totalHpp;
-            
-            $monthYear = Carbon::createFromFormat('Y-m', $yearMonth);
-            
-            return [
-                'year_month' => $yearMonth,
-                'month_name' => $monthYear->format('M Y'),
-                'order_count' => $monthOrders->count(),
-                'total_value' => $totalValue,
-                'total_nominal' => $totalNominal,
-                'total_hpp' => $totalHpp,
-                'total_gross_profit' => $totalGrossProfit,
-                'total_volume' => $totalVolume,
-                'avg_value' => $monthOrders->count() > 0 ? $totalValue / $monthOrders->count() : 0,
-                'avg_volume' => $monthOrders->count() > 0 ? $totalVolume / $monthOrders->count() : 0,
-                'value_volume_ratio' => $totalVolume > 0 ? $totalValue / $totalVolume : 0,
-            ];
-        })->sortBy('year_month');
-        
-        // Calculate total saldo masuk, nominal, HPP, and volume from financial transactions
+
+        // Keep counts in SQL and aggregate the report one chunk at a time.
+        $totalAllOrders = (clone $query)->count();
+        $totalFilteredOrders = 0;
+
+        $monthlyTotals = [];
+        $platformTotals = [];
         $totalValue = 0;
         $totalNominal = 0;
         $totalVolume = 0;
         $totalHpp = 0;
-        
-        foreach ($orders as $order) {
-            // Calculate nominal and HPP from order_items
-            foreach ($order->orderItems as $item) {
-                $totalNominal += $item->price_after_discount * $item->quantity;
-                
-                // Calculate HPP for this item
-                if ($item->warehouseStock && $item->warehouseStock->penerimaanDetail) {
-                    $hppPerUnit = $calculateHpp($item->warehouseStock->penerimaanDetail);
-                    $totalHpp += $hppPerUnit * $item->quantity;
+        $hppByPenerimaanDetail = [];
+
+        $query->chunk(6000, function($orders) use (&$monthlyTotals, &$platformTotals, &$totalValue, &$totalNominal, &$totalVolume, &$totalHpp, &$totalFilteredOrders, &$hppByPenerimaanDetail, $calculateHpp) {
+            foreach ($orders as $order) {
+                // These relations are already constrained to positive saldo_masuk
+                // in the eager-load query above; reuse the loaded collections.
+                $shopeeTransactions = $order->shopeeFinancialTransactions;
+                $shopee2Transactions = $order->shopee2FinancialTransactions;
+                $tiktokTransactions = $order->tiktokFinancialTransactions;
+                $tiktok2Transactions = $order->tiktok2FinancialTransactions;
+
+                $hasValidTransaction = $shopeeTransactions->isNotEmpty()
+                    || $tiktokTransactions->isNotEmpty();
+                if (!$hasValidTransaction) {
+                    continue;
                 }
+
+                $totalFilteredOrders++;
+                $yearMonth = substr((string) $order->getRawOriginal('tanggal'), 0, 7);
+                $platformId = $order->platform_id;
+
+                if (!isset($monthlyTotals[$yearMonth])) {
+                    $monthlyTotals[$yearMonth] = [
+                        'order_count' => 0,
+                        'total_value' => 0,
+                        'total_nominal' => 0,
+                        'total_hpp' => 0,
+                        'total_volume' => 0,
+                    ];
+                }
+                if (!isset($platformTotals[$platformId])) {
+                    $platformTotals[$platformId] = [
+                        'order_count' => 0,
+                        'total_value' => 0,
+                        'total_nominal' => 0,
+                        'total_hpp' => 0,
+                        'total_volume' => 0,
+                    ];
+                }
+
+                $orderNominal = 0;
+                $orderHpp = 0;
+                foreach ($order->orderItems as $item) {
+                    $orderNominal += $item->price_after_discount * $item->quantity;
+                    if ($item->warehouseStock && $item->warehouseStock->penerimaanDetail) {
+                        $penerimaanDetail = $item->warehouseStock->penerimaanDetail;
+                        $penerimaanDetailId = $penerimaanDetail->getKey();
+                        if (!isset($hppByPenerimaanDetail[$penerimaanDetailId])) {
+                            $hppByPenerimaanDetail[$penerimaanDetailId] = $calculateHpp($penerimaanDetail);
+                        }
+
+                        $orderHpp += $hppByPenerimaanDetail[$penerimaanDetailId] * $item->quantity;
+                    }
+                }
+                $monthlyValue = 0;
+                $monthlyVolume = 0;
+                foreach ($shopeeTransactions as $transaction) {
+                    $monthlyValue += $transaction->saldo_masuk;
+                    $monthlyVolume += $transaction->qty > 0 ? $transaction->qty : 0;
+                }
+                foreach ($tiktokTransactions as $transaction) {
+                    $monthlyValue += $transaction->saldo_masuk;
+                    $monthlyVolume += $transaction->qty > 0 ? $transaction->qty : 0;
+                }
+
+                $platformValue = $monthlyValue;
+                $platformVolume = $monthlyVolume;
+                foreach ($shopee2Transactions as $transaction) {
+                    $platformValue += $transaction->saldo_masuk;
+                }
+                foreach ($tiktok2Transactions as $transaction) {
+                    $platformValue += $transaction->saldo_masuk;
+                }
+                $monthlyTotals[$yearMonth]['order_count']++;
+                $monthlyTotals[$yearMonth]['total_value'] += $monthlyValue;
+                $monthlyTotals[$yearMonth]['total_nominal'] += $orderNominal;
+                $monthlyTotals[$yearMonth]['total_hpp'] += $orderHpp;
+                $monthlyTotals[$yearMonth]['total_volume'] += $monthlyVolume;
+
+                $platformTotals[$platformId]['order_count']++;
+                $platformTotals[$platformId]['total_value'] += $platformValue;
+                $platformTotals[$platformId]['total_nominal'] += $orderNominal;
+                $platformTotals[$platformId]['total_hpp'] += $orderHpp;
+                $platformTotals[$platformId]['total_volume'] += $platformVolume;
+
+                $totalValue += $monthlyValue;
+                $totalNominal += $orderNominal;
+                $totalHpp += $orderHpp;
+                $totalVolume += $monthlyVolume;
             }
-            
-            // Process Shopee transactions
-            foreach ($order->shopeeFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                $totalValue += $transaction->saldo_masuk;
-                $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-            }
-            
-            // Process TikTok transactions
-            foreach ($order->tiktokFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                $totalValue += $transaction->saldo_masuk;
-                $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-            }
-        }
-        
+        });
+
+        $monthlySummary = collect($monthlyTotals)->map(function($monthTotals, $yearMonth) {
+            $monthYear = Carbon::createFromFormat('Y-m', $yearMonth);
+            $totalValue = $monthTotals['total_value'];
+            $totalVolume = $monthTotals['total_volume'];
+            $orderCount = $monthTotals['order_count'];
+            $totalHpp = $monthTotals['total_hpp'];
+
+            return [
+                'year_month' => $yearMonth,
+                'month_name' => $monthYear->format('M Y'),
+                'order_count' => $orderCount,
+                'total_value' => $totalValue,
+                'total_nominal' => $monthTotals['total_nominal'],
+                'total_hpp' => $totalHpp,
+                'total_gross_profit' => $totalValue - $totalHpp,
+                'total_volume' => $totalVolume,
+                'avg_value' => $orderCount > 0 ? $totalValue / $orderCount : 0,
+                'avg_volume' => $orderCount > 0 ? $totalVolume / $orderCount : 0,
+                'value_volume_ratio' => $totalVolume > 0 ? $totalValue / $totalVolume : 0,
+            ];
+        })->sortBy('year_month');
+
         $totalGrossProfit = $totalValue - $totalHpp;
-        
-        // Calculate overall summary
         $summary = [
-            'total_orders' => $orders->count(),
+            'total_orders' => $totalFilteredOrders,
             'total_value' => $totalValue,
             'total_nominal' => $totalNominal,
             'total_hpp' => $totalHpp,
             'total_gross_profit' => $totalGrossProfit,
             'total_volume' => $totalVolume,
-            'avg_order_value' => $orders->count() > 0 ? 
-                $totalValue / $orders->count() : 0,
-            'avg_order_volume' => $orders->count() > 0 ?
-                $totalVolume / $orders->count() : 0,
+            'avg_order_value' => $totalFilteredOrders > 0 ? $totalValue / $totalFilteredOrders : 0,
+            'avg_order_volume' => $totalFilteredOrders > 0 ? $totalVolume / $totalFilteredOrders : 0,
             'months_count' => $monthlySummary->count(),
-            'avg_value_volume_ratio' => $totalVolume > 0 ? 
-                $totalValue / $totalVolume : 0,
-            'total_all_orders' => $allOrders->count(),
-            'total_filtered_orders' => $orders->count(),
-            'percent_filtered' => $allOrders->count() > 0 
-                ? round(($orders->count() / $allOrders->count()) * 100, 1) 
-                : 0,
+            'avg_value_volume_ratio' => $totalVolume > 0 ? $totalValue / $totalVolume : 0,
+            'total_all_orders' => $totalAllOrders,
+            'total_filtered_orders' => $totalFilteredOrders,
+            'percent_filtered' => $totalAllOrders > 0 ? round(($totalFilteredOrders / $totalAllOrders) * 100, 1) : 0,
         ];
-        
-        // Get summary by platform
-        $platformSummary = [];
-        if ($orders->count() > 0) {
-            $platformSummary = $orders->groupBy('platform_id')->map(function($platformOrders, $platformId) use ($calculateHpp) {
-                $platform = Platform::find($platformId);
-                
-                // Calculate total saldo masuk, nominal, HPP, and volume for this platform
-                $totalValue = 0;
-                $totalNominal = 0;
-                $totalVolume = 0;
-                $totalHpp = 0;
-                
-                foreach ($platformOrders as $order) {
-                    // Calculate nominal and HPP from order_items
-                    foreach ($order->orderItems as $item) {
-                        $totalNominal += $item->price_after_discount * $item->quantity;
-                        
-                        // Calculate HPP for this item
-                        if ($item->warehouseStock && $item->warehouseStock->penerimaanDetail) {
-                            $hppPerUnit = $calculateHpp($item->warehouseStock->penerimaanDetail);
-                            $totalHpp += $hppPerUnit * $item->quantity;
-                        }
-                    }
-                    
-                    // Add financial transactions - check all available transaction types
-                    // Shopee transactions
-                    foreach ($order->shopeeFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                        $totalValue += $transaction->saldo_masuk;
-                        $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-                    }
-                    
-                    // Shopee2 transactions
-                    foreach ($order->shopee2FinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                        $totalValue += $transaction->saldo_masuk;
-                        $totalVolume += 0; // Shopee2 doesn't have qty
-                    }
-                    
-                    // TikTok transactions
-                    foreach ($order->tiktokFinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                        $totalValue += $transaction->saldo_masuk;
-                        $totalVolume += $transaction->qty > 0 ? $transaction->qty : 0;
-                    }
-                    
-                    // TikTok2 transactions
-                    foreach ($order->tiktok2FinancialTransactions->where('saldo_masuk', '>', 0) as $transaction) {
-                        $totalValue += $transaction->saldo_masuk;
-                        $totalVolume += 0; // TikTok2 doesn't have qty
-                    }
-                }
-                
-                $totalGrossProfit = $totalValue - $totalHpp;
-                
-                return [
-                    'platform' => $platform ? $platform->name : 'Unknown',
-                    'order_count' => $platformOrders->count(),
-                    'total_value' => $totalValue,
-                    'total_nominal' => $totalNominal,
-                    'total_hpp' => $totalHpp,
-                    'total_gross_profit' => $totalGrossProfit,
-                    'total_volume' => $totalVolume,
-                ];
-            });
-        }
-        
+
+        $platformSummary = collect($platformTotals)->map(function($platformTotals, $platformId) {
+            $platform = Platform::find($platformId);
+            $totalValue = $platformTotals['total_value'];
+            $totalHpp = $platformTotals['total_hpp'];
+
+            return [
+                'platform' => $platform ? $platform->name : 'Unknown',
+                'order_count' => $platformTotals['order_count'],
+                'total_value' => $totalValue,
+                'total_nominal' => $platformTotals['total_nominal'],
+                'total_hpp' => $totalHpp,
+                'total_gross_profit' => $totalValue - $totalHpp,
+                'total_volume' => $platformTotals['total_volume'],
+            ];
+        });
+
         return view('analytics.monthly_sales_summary', [
             'monthlySummary' => $monthlySummary,
             'platforms' => $platforms,

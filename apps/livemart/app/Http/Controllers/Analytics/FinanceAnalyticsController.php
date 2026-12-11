@@ -213,15 +213,33 @@ class FinanceAnalyticsController extends Controller
             });
         });
 
-        // Calculate totals for cards from filtered data
-        $totalCount = $query->count();
-        $totalNominalFix = $query->sum('nominal_fix');
-        $totalSaldoMasuk = $query->sum('saldo_masuk');
-        $totalOutstanding = $query->sum('outstanding');
-        
-        // Get all transactions with orders to ensure no empty data
-        $transactions = clone $query;
-        $transactions = $transactions->orderBy('tanggal_order', 'desc')->paginate(15);
+        // Calculate card totals once; paginate with the same total to avoid another count query.
+        $totals = (clone $query)
+            ->selectRaw('COUNT(*) as total_count')
+            ->selectRaw('COALESCE(SUM(nominal_fix), 0) as total_nominal_fix')
+            ->selectRaw('COALESCE(SUM(saldo_masuk), 0) as total_saldo_masuk')
+            ->selectRaw('COALESCE(SUM(outstanding), 0) as total_outstanding')
+            ->first();
+
+        $totalCount = (int) ($totals->total_count ?? 0);
+        $totalNominalFix = (float) ($totals->total_nominal_fix ?? 0);
+        $totalSaldoMasuk = (float) ($totals->total_saldo_masuk ?? 0);
+        $totalOutstanding = (float) ($totals->total_outstanding ?? 0);
+
+        $perPage = 15;
+        $page = \Illuminate\Pagination\LengthAwarePaginator::resolveCurrentPage();
+        $transactions = (clone $query)
+            ->orderBy('tanggal_order', 'desc')
+            ->forPage($page, $perPage)
+            ->get();
+
+        $transactions = new \Illuminate\Pagination\LengthAwarePaginator(
+            $transactions,
+            $totalCount,
+            $perPage,
+            $page,
+            ['path' => $request->url(), 'query' => $request->query()]
+        );
         
         // Group transactions by order number for display
         $groupedTransactions = $transactions->getCollection()->groupBy('no_order');
@@ -526,4 +544,4 @@ class FinanceAnalyticsController extends Controller
             true
         );
     }
-} 
+}

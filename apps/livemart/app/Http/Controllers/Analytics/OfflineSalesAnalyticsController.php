@@ -289,7 +289,13 @@ class OfflineSalesAnalyticsController extends Controller
         
         // Build the query for offline sales
         $query = \App\Models\OfflineSale::withoutGlobalScope('mainCategory')
-            ->with(['items', 'items.product', 'customerInfo']);
+            ->with([
+                'items',
+                'items.product',
+                'items.warehouseStock',
+                'items.barangKeluar.financeOffline',
+                'customerInfo',
+            ]);
             
         // Apply date filter
         if ($startDate && $endDate) {
@@ -303,6 +309,22 @@ class OfflineSalesAnalyticsController extends Controller
         
         // Get the sales
         $sales = $query->get();
+
+        $offlineSaleItemIds = $sales->flatMap(function ($sale) {
+            return $sale->items->pluck('id');
+        })->all();
+
+        $returnQtyByItem = collect();
+        if (! empty($offlineSaleItemIds)) {
+            $returnQtyByItem = \App\Models\ReturOfflineSaleDetail::query()
+                ->whereIn('offline_sale_item_id', $offlineSaleItemIds)
+                ->whereHas('returOfflineSale', function ($query) {
+                    $query->where('status', 'selesai');
+                })
+                ->selectRaw('offline_sale_item_id, SUM(qty) as total_qty')
+                ->groupBy('offline_sale_item_id')
+                ->pluck('total_qty', 'offline_sale_item_id');
+        }
         
         // Sort by the selected criteria
         $sortBy = $request->input('sort', 'date_newest');
@@ -325,7 +347,7 @@ class OfflineSalesAnalyticsController extends Controller
         }
         
         // Calculate total volume for each sale
-        $sales = $sales->map(function ($sale) {
+        $sales = $sales->map(function ($sale) use ($returnQtyByItem) {
             $sale->total_volume = $sale->items->sum('quantity');
             
             // Calculate actual value and volume after returns
@@ -334,11 +356,7 @@ class OfflineSalesAnalyticsController extends Controller
             
             foreach ($sale->items as $item) {
                 // Get return quantity for this specific item
-                $itemQtyRetur = \App\Models\ReturOfflineSaleDetail::where('offline_sale_item_id', $item->id)
-                    ->whereHas('returOfflineSale', function($q) { $q->where('status', 'selesai'); })
-                    ->sum('qty');
-                
-                $itemQtyRetur = (float) $itemQtyRetur;
+                $itemQtyRetur = (float) ($returnQtyByItem[$item->id] ?? 0);
                 $qtyRetur += $itemQtyRetur;
                 
                 // Calculate quantity after return for this item

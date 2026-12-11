@@ -18,13 +18,15 @@ class SalesDetailQuery
      * Build the order_items_with_retur CTE with correct retur calculation
      * Based on view blade logic: originalQty = currentQty + qtyRetur, remainingQty = max(0, originalQty - qtyRetur) = currentQty
      */
-    private static function buildOrderItemsWithReturCTE(): string
+    private static function buildOrderItemsWithReturCTE(bool $positiveQtyOnly = false): string
     {
         // Based on export/view blade logic:
         // originalQty = currentQty + qtyRetur
         // remainingQty = max(0, originalQty - qtyRetur) = max(0, currentQty + qtyRetur - qtyRetur) = max(0, currentQty)
         // So remainingQty = currentQty = oi.quantity (since oi.quantity is already the current quantity after retur)
         // Therefore: remaining_value = price_after_discount * quantity
+        $quantityFilter = $positiveQtyOnly ? 'WHERE oi.quantity > 0' : '';
+
         return "
             order_items_with_retur AS (
                 SELECT 
@@ -37,13 +39,14 @@ class SalesDetailQuery
                     -- Remaining value: price * quantity (matching export calculation)
                     (oi.price_after_discount * GREATEST(0, oi.quantity)) as remaining_value
                 FROM order_items oi
+                {$quantityFilter}
             )";
     }
     
     /**
      * Build query untuk sales detail with pagination
      */
-    public static function build(array $filters = [], int $perPage = 25, int $page = 1, bool $excludeZeroQty = true): string
+    public static function build(array $filters = [], int $perPage = 25, int $page = 1, bool $excludeZeroQty = true, bool $includeSummary = false): string
     {
         $startDate = $filters['start_date'] ?? null;
         $endDate = $filters['end_date'] ?? null;
@@ -86,7 +89,7 @@ class SalesDetailQuery
         
         // Build order items CTE (no need for retur_details since remaining_qty = current_qty)
         $returCTE = "
-            " . self::buildOrderItemsWithReturCTE() . ",
+            " . self::buildOrderItemsWithReturCTE($excludeZeroQty) . ",
             orders_with_totals AS (
                 SELECT 
                     o.id as order_id,
@@ -101,6 +104,40 @@ class SalesDetailQuery
                 GROUP BY o.id, o.order_number, o.tanggal, o.platform_id
                 {$zeroQtyClause}
             )";
+
+        $summarySelect = '';
+        if ($includeSummary) {
+            $returCTE .= ",
+            report_summary AS (
+                SELECT COUNT(*) as total_orders,
+                       COALESCE(SUM(order_total_value), 0) as total_value,
+                       COALESCE(SUM(order_total_volume), 0) as total_volume,
+                       CASE WHEN COUNT(*) > 0 THEN COALESCE(SUM(order_total_value), 0) / COUNT(*) ELSE 0 END as avg_order_value,
+                       CASE WHEN COUNT(*) > 0 THEN COALESCE(SUM(order_total_volume), 0) / COUNT(*) ELSE 0 END as avg_order_volume
+                FROM orders_with_totals
+            ),
+            all_orders_count AS (
+                SELECT COUNT(*) as total
+                FROM orders o
+                WHERE 1=1{$dateFilter}{$platformFilter}{$searchFilter}
+            ),
+            orders_with_retur_count AS (
+                SELECT COUNT(DISTINCT rp.order_id) as total
+                FROM retur_penjualans rp
+                INNER JOIN orders o ON rp.order_id = o.id
+                WHERE rp.status IN ('draft', 'selesai')
+                {$dateFilter}{$platformFilter}{$searchFilter}
+            )";
+            $summarySelect = "
+                rs.total_orders as report_total_orders,
+                rs.total_value as report_total_value,
+                rs.total_volume as report_total_volume,
+                rs.avg_order_value as report_avg_order_value,
+                rs.avg_order_volume as report_avg_order_volume,
+                aoc.total as report_total_orders_all,
+                rwrc.total as report_total_returns,
+            ";
+        }
         
         // Build ORDER BY
         $orderBy = self::buildOrderBy($sortBy);
@@ -110,6 +147,7 @@ class SalesDetailQuery
         return "
             WITH {$returCTE}
             SELECT 
+                {$summarySelect}
                 o.id,
                 o.order_number,
                 o.tanggal,
@@ -120,6 +158,7 @@ class SalesDetailQuery
             FROM orders o
             INNER JOIN orders_with_totals owt ON o.id = owt.order_id
             LEFT JOIN platforms p ON p.id = o.platform_id
+            " . ($includeSummary ? 'CROSS JOIN report_summary rs CROSS JOIN all_orders_count aoc CROSS JOIN orders_with_retur_count rwrc' : '') . "
             {$orderBy}
             LIMIT {$perPage} OFFSET {$offset}";
     }
@@ -168,7 +207,7 @@ class SalesDetailQuery
         
         // Build order items CTE (no need for retur_details since remaining_qty = current_qty)
         $returCTE = "
-            " . self::buildOrderItemsWithReturCTE() . ",
+            " . self::buildOrderItemsWithReturCTE($excludeZeroQty) . ",
             orders_with_totals AS (
                 SELECT 
                     o.id as order_id,
@@ -231,7 +270,7 @@ class SalesDetailQuery
         
         // Build order items CTE (no need for retur_details since remaining_qty = current_qty)
         $returCTE = "
-            " . self::buildOrderItemsWithReturCTE() . ",
+            " . self::buildOrderItemsWithReturCTE($excludeZeroQty) . ",
             orders_with_totals AS (
                 SELECT 
                     o.id as order_id,

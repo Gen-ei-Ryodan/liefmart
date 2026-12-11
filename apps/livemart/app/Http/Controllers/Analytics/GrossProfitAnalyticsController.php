@@ -49,6 +49,7 @@ class GrossProfitAnalyticsController extends Controller
                 'items.product', 
                 'items.warehouseStock',
                 'items.warehouseStock.penerimaanDetail',
+                'items.barangKeluar.financeOffline.payments',
                 'customerInfo',
             ]);
             
@@ -80,14 +81,26 @@ class GrossProfitAnalyticsController extends Controller
         
         // Get the sales
         $sales = $query->get();
+        $financeInvoicesBySale = $sales->mapWithKeys(function ($sale) {
+            $invoices = $sale->items
+                ->flatMap(function ($item) {
+                    return $item->barangKeluar->pluck('financeOffline');
+                })
+                ->filter()
+                ->unique('id')
+                ->sortBy('id')
+                ->values();
+
+            return [$sale->id => $invoices];
+        });
         
         // Process sales data for profit calculation
-        $profitData = $sales->map(function ($sale) {
+        $profitData = $sales->map(function ($sale) use ($financeInvoicesBySale) {
             $totalPaymentAmount = 0;
             $paymentDate = null;
             
             // Get payment information
-            $financeOffline = $sale->finance_offline; // Use the accessor
+            $financeOffline = $financeInvoicesBySale->get($sale->id, collect());
             if ($financeOffline && $financeOffline->isNotEmpty()) {
                 $totalPaymentAmount = $financeOffline->sum(function($invoice) {
                     return $invoice->payments ? $invoice->payments->sum('amount') : 0;
@@ -212,8 +225,8 @@ class GrossProfitAnalyticsController extends Controller
         // Use actual payment amount from invoices to match list invoice calculation
         // Calculate total revenue by summing unique payment per sale (not per item)
         // Since each sale's items have the same payment_per_invoice, we need to group by sale
-        $totalRevenue = $sales->sum(function($sale) {
-            $financeOffline = $sale->finance_offline;
+        $totalRevenue = $sales->sum(function($sale) use ($financeInvoicesBySale) {
+            $financeOffline = $financeInvoicesBySale->get($sale->id, collect());
             if ($financeOffline && $financeOffline->isNotEmpty()) {
                 return $financeOffline->sum(function($invoice) {
                     return $invoice->payments ? $invoice->payments->sum('amount') : 0;

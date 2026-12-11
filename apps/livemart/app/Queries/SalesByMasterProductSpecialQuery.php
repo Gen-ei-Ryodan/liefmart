@@ -9,6 +9,7 @@ class SalesByMasterProductSpecialQuery
 {
     protected $request;
     protected $perPage = 20;
+    protected $paginationTotal;
 
     public function __construct(Request $request)
     {
@@ -24,8 +25,8 @@ class SalesByMasterProductSpecialQuery
         $page = $this->request->input('page', 1);
         $offset = ($page - 1) * $this->perPage;
 
-        // Get total count
-        $totalCount = $this->getTotalCount();
+        // Reuse a matching count calculated by getSummary() when available.
+        $totalCount = $this->paginationTotal ?? $this->getTotalCount();
 
         // Get paginated data
         $data = $this->getPaginatedData($offset, $this->perPage);
@@ -58,6 +59,7 @@ class SalesByMasterProductSpecialQuery
         $filters = $this->getFilters();
         $sql = $this->buildSummaryQuery($filters);
         $result = DB::selectOne($sql);
+        $this->paginationTotal = (int) ($result->pagination_total ?? 0);
         
         $totalRevenue = (float) ($result->total_revenue ?? 0);
         $totalCapital = (float) ($result->total_capital ?? 0);
@@ -114,6 +116,7 @@ class SalesByMasterProductSpecialQuery
                 INNER JOIN distinct_orders do ON do.order_number = fs.no_order
             )
             SELECT 
+                COUNT(DISTINCT barang_keluar_id) as pagination_total,
                 COUNT(*) as total_rows,
                 COUNT(*) as total_products,
                 -- Use total_saldo_masuk directly from financial_summary (not proportional revenue)
@@ -228,16 +231,6 @@ class SalesByMasterProductSpecialQuery
             INNER JOIN barang_keluar bk ON bk.order_item_id = oi.id
             INNER JOIN warehouse_stock ws ON ws.id = bk.warehouse_stock_id
             INNER JOIN products p ON p.id = ws.product_id
-            LEFT JOIN mapping_barangs mb ON mb.id = (
-                SELECT mb2.id
-                FROM mapping_barangs mb2
-                WHERE mb2.platform_product_id = pp.id
-                  AND mb2.product_id = p.id
-                  AND COALESCE(mb2.valid_from, mb2.created_at) <= o.created_at
-                  AND (mb2.valid_until IS NULL OR mb2.valid_until >= o.created_at)
-                ORDER BY COALESCE(mb2.valid_from, mb2.created_at) DESC
-                LIMIT 1
-            )
             INNER JOIN financial_summary fs ON fs.no_order = o.order_number
             {$whereClause}
         ";
@@ -479,25 +472,12 @@ class SalesByMasterProductSpecialQuery
             INNER JOIN platforms pl ON pl.id = o.platform_id
             INNER JOIN order_items oi ON oi.order_id = o.id
             INNER JOIN platform_products pp ON pp.id = oi.platform_product_id
-            -- Mapping selection: timestamp-based versioning (select mapping valid at order creation time)
-            -- For package products, we need to join mapping based on both platform_product_id AND product_id
-            -- This ensures we get the correct mapping for each product in the package
             INNER JOIN barang_keluar bk ON bk.order_item_id = oi.id
             INNER JOIN warehouse_stock ws ON ws.id = bk.warehouse_stock_id
             INNER JOIN products p ON p.id = ws.product_id
             LEFT JOIN product_initial_price_versions pipv ON pipv.product_id = p.id
                 AND pipv.valid_from <= o.created_at
                 AND (pipv.valid_until IS NULL OR pipv.valid_until > o.created_at)
-            LEFT JOIN mapping_barangs mb ON mb.id = (
-                SELECT mb2.id
-                FROM mapping_barangs mb2
-                WHERE mb2.platform_product_id = pp.id
-                  AND mb2.product_id = p.id
-                  AND COALESCE(mb2.valid_from, mb2.created_at) <= o.created_at
-                  AND (mb2.valid_until IS NULL OR mb2.valid_until >= o.created_at)
-                ORDER BY COALESCE(mb2.valid_from, mb2.created_at) DESC
-                LIMIT 1
-            )
             INNER JOIN financial_summary fs ON fs.no_order = o.order_number
             LEFT JOIN order_value ov ON ov.order_id = o.id
             {$whereClause}

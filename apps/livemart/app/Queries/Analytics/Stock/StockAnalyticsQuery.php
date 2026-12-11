@@ -101,18 +101,17 @@ class StockAnalyticsQuery
                     AND ws.expired_date < NOW() 
                     THEN ws.product_id 
                 END) as expired_products_count,
-                COUNT(DISTINCT CASE 
-                    WHEN (
-                        SELECT COUNT(DISTINCT ws2.expired_date) 
-                        FROM warehouse_stock ws2 
-                        WHERE ws2.product_id = ws.product_id 
-                        AND ws2.expired_date IS NOT NULL
-                        AND ws2.is_damaged = 0
-                    ) > 1 
-                    THEN ws.product_id 
-                END) as multi_ed_products_count
+                COUNT(DISTINCT multi_ed.product_id) as multi_ed_products_count
             FROM warehouse_stock ws
             INNER JOIN products p ON ws.product_id = p.id
+            LEFT JOIN (
+                SELECT ws2.product_id
+                FROM warehouse_stock ws2
+                WHERE ws2.expired_date IS NOT NULL
+                AND ws2.is_damaged = 0
+                GROUP BY ws2.product_id
+                HAVING COUNT(DISTINCT ws2.expired_date) > 1
+            ) as multi_ed ON multi_ed.product_id = ws.product_id
             WHERE ws.is_damaged = 0
             {$conditions}
         ";

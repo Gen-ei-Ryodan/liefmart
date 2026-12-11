@@ -48,7 +48,7 @@ class UnpaidOrdersController extends Controller
         // Build base query with SQL calculations
         // Use withoutGlobalScope for both to ensure all unpaid orders are shown
         // regardless of main category filter, since unpaid orders should show all orders
-        $buildQuery = function() use ($filters) {
+        $buildQuery = function(bool $forCount = false) use ($filters) {
             $query = Order::withoutGlobalScope('mainCategory');
             
             // Base filters for unpaid orders
@@ -66,10 +66,10 @@ class UnpaidOrdersController extends Controller
             
             // Date filters
             if ($filters['from_date']) {
-                $query->whereDate('tanggal', '>=', $filters['from_date']);
+                $query->where('tanggal', '>=', $filters['from_date']);
             }
             if ($filters['to_date']) {
-                $query->whereDate('tanggal', '<=', $filters['to_date']);
+                $query->where('tanggal', '<=', $filters['to_date']);
             }
             
             // Order number filter
@@ -86,64 +86,69 @@ class UnpaidOrdersController extends Controller
             }
             
             // Add SQL calculations for order items
-            $query->select([
-                'orders.id',
-                'orders.platform_id',
-                'orders.order_number',
-                'orders.tanggal',
-                'orders.status',
-                'orders.created_at',
-                'orders.updated_at',
-                DB::raw('COUNT(DISTINCT order_items.id) as total_items'),
-                DB::raw('COALESCE(SUM(order_items.quantity), 0) as total_quantity'),
-                DB::raw('COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0) as total_value'),
-                DB::raw('COALESCE(DATEDIFF(NOW(), orders.tanggal), 0) as days_since_order'),
-                DB::raw('COALESCE(SUM(order_items.quantity), 0) as order_total_quantity'),
-                DB::raw('COALESCE((
+            $returnedQuantity = DB::raw('COALESCE((
                     SELECT SUM(rpd.qty)
                     FROM retur_penjualan_details rpd
                     INNER JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
                     INNER JOIN order_items oi ON rpd.order_item_id = oi.id
                     WHERE oi.order_id = orders.id
                     AND rp.status IN ("draft", "selesai")
-                ), 0) as returned_quantity'),
-                DB::raw('CASE 
-                    WHEN EXISTS (
-                        SELECT 1 
-                        FROM retur_penjualans rp2 
-                        WHERE rp2.order_id = orders.id 
-                        AND rp2.status = "selesai"
-                    ) AND (
-                        SELECT COALESCE(SUM(rpd.qty), 0)
-                        FROM retur_penjualan_details rpd
-                        INNER JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
-                        INNER JOIN order_items oi ON rpd.order_item_id = oi.id
-                        WHERE oi.order_id = orders.id
-                        AND rp.status = "selesai"
-                    ) < (
-                        SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = orders.id
-                    ) THEN 1 
-                    ELSE 0 
-                END as is_return_unpaid'),
-                DB::raw('CASE 
-                    WHEN EXISTS (
-                        SELECT 1 
-                        FROM retur_penjualans rp3 
-                        WHERE rp3.order_id = orders.id 
-                        AND rp3.status = "selesai"
-                    ) AND (
-                        SELECT COALESCE(SUM(rpd.qty), 0)
-                        FROM retur_penjualan_details rpd
-                        INNER JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
-                        INNER JOIN order_items oi ON rpd.order_item_id = oi.id
-                        WHERE oi.order_id = orders.id
-                        AND rp.status = "selesai"
-                    ) < (
-                        SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = orders.id
-                    ) THEN "RETUR SEBAGIAN" 
-                    ELSE NULL 
-                END as unpaid_reason')
-            ])
+                ), 0) as returned_quantity');
+
+            $select = $forCount
+                ? [
+                    'orders.id',
+                    DB::raw('COALESCE(SUM(order_items.quantity), 0) as order_total_quantity'),
+                    DB::raw('COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0) as total_value'),
+                    $returnedQuantity,
+                ]
+                : [
+                    'orders.id',
+                    'orders.platform_id',
+                    'orders.order_number',
+                    'orders.tanggal',
+                    'orders.status',
+                    'orders.created_at',
+                    'orders.updated_at',
+                    DB::raw('COUNT(DISTINCT order_items.id) as total_items'),
+                    DB::raw('COALESCE(SUM(order_items.quantity), 0) as total_quantity'),
+                    DB::raw('COALESCE(SUM(order_items.price_after_discount * order_items.quantity), 0) as total_value'),
+                    DB::raw('COALESCE(DATEDIFF(NOW(), orders.tanggal), 0) as days_since_order'),
+                    DB::raw('COALESCE(SUM(order_items.quantity), 0) as order_total_quantity'),
+                    $returnedQuantity,
+                    DB::raw('CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM retur_penjualans rp2
+                            WHERE rp2.order_id = orders.id AND rp2.status = "selesai"
+                        ) AND (
+                            SELECT COALESCE(SUM(rpd.qty), 0)
+                            FROM retur_penjualan_details rpd
+                            INNER JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
+                            INNER JOIN order_items oi ON rpd.order_item_id = oi.id
+                            WHERE oi.order_id = orders.id AND rp.status = "selesai"
+                        ) < (
+                            SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = orders.id
+                        ) THEN 1
+                        ELSE 0
+                    END as is_return_unpaid'),
+                    DB::raw('CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM retur_penjualans rp3
+                            WHERE rp3.order_id = orders.id AND rp3.status = "selesai"
+                        ) AND (
+                            SELECT COALESCE(SUM(rpd.qty), 0)
+                            FROM retur_penjualan_details rpd
+                            INNER JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
+                            INNER JOIN order_items oi ON rpd.order_item_id = oi.id
+                            WHERE oi.order_id = orders.id AND rp.status = "selesai"
+                        ) < (
+                            SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = orders.id
+                        ) THEN "RETUR SEBAGIAN"
+                        ELSE NULL
+                    END as unpaid_reason'),
+                ];
+
+            $query->select($select)
             ->leftJoin('order_items', 'orders.id', '=', 'order_items.order_id')
             ->groupBy('orders.id', 'orders.platform_id', 'orders.order_number', 'orders.tanggal', 'orders.status', 'orders.created_at', 'orders.updated_at');
             
@@ -164,11 +169,11 @@ class UnpaidOrdersController extends Controller
             return $query;
         };
         
-        // Build query
+        // Count only the selected expressions required by HAVING; leave the page query unchanged.
+        $totalCount = $buildQuery(true)->count();
+
+        // Build the full query for page rows.
         $query = $buildQuery();
-        
-        // Get total count separately (without loading all data)
-        $totalCount = $query ? $query->count() : 0;
         
         // Get pagination parameters
         $perPage = $request->get('per_page', 15);
@@ -187,10 +192,11 @@ class UnpaidOrdersController extends Controller
             );
         } else {
             // Get results with sorting and pagination
-            $results = $query->orderBy($sortBy, $sortOrder)
+            $results = $query->with('platform')->orderBy($sortBy, $sortOrder)
                 ->offset(($page - 1) * $perPage)
                 ->limit($perPage)
                 ->get();
+
             
             $unpaidOrders = new \Illuminate\Pagination\LengthAwarePaginator(
                 $results,
@@ -406,4 +412,4 @@ class UnpaidOrdersController extends Controller
 
 
 
-} 
+}

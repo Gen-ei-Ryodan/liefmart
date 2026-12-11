@@ -244,12 +244,34 @@ class ProductAnalyticsController extends Controller
             $endDate = $endDateCarbon->format('Y-m-d');
         }
         
-        // Build main query with returns calculated in database (subquery)
+        $returnTotalsQuery = DB::table('retur_penjualan_details as rpd')
+            ->join('retur_penjualans as rp', 'rpd.retur_penjualan_id', '=', 'rp.id')
+            ->join('order_items as oi2', 'rpd.order_item_id', '=', 'oi2.id')
+            ->join('orders as o2', 'oi2.order_id', '=', 'o2.id')
+            ->whereIn('rp.status', ['draft', 'selesai'])
+            ->whereBetween('o2.tanggal', [$startDateCarbon, $endDateCarbon])
+            ->select('oi2.platform_product_id')
+            ->selectRaw('SUM(rpd.qty) as qty_retur_individual')
+            ->groupBy('oi2.platform_product_id');
+
+        $packageQuantitiesQuery = DB::table('mapping_barangs')
+            ->where('is_active', 1)
+            ->select('platform_product_id')
+            ->selectRaw('SUM(quantity) as package_quantity')
+            ->groupBy('platform_product_id');
+
+        // Build main query with return and package totals pre-aggregated by product.
         // FIXED: Exclude orders that have returns from order_count
         $query = DB::table('order_items')
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('platform_products', 'order_items.platform_product_id', '=', 'platform_products.id')
             ->join('platforms', 'platform_products.platform_id', '=', 'platforms.id')
+            ->leftJoinSub($returnTotalsQuery, 'return_totals', function($join) {
+                $join->on('return_totals.platform_product_id', '=', 'platform_products.id');
+            })
+            ->leftJoinSub($packageQuantitiesQuery, 'package_totals', function($join) {
+                $join->on('package_totals.platform_product_id', '=', 'platform_products.id');
+            })
             ->whereBetween('orders.tanggal', [$startDateCarbon, $endDateCarbon])
             ->whereNotNull('orders.platform_id')
             // Exclude orders that have returns
@@ -268,25 +290,8 @@ class ProductAnalyticsController extends Controller
                 DB::raw('SUM(order_items.quantity) as total_quantity'),
                 DB::raw('COUNT(DISTINCT order_items.order_id) as order_count'),
                 DB::raw('SUM(order_items.price_after_discount * order_items.quantity) as total_value'),
-                // Subquery untuk hitung retur (individual units) - from ALL orders in period
-                DB::raw('(
-                    SELECT COALESCE(SUM(rpd.qty), 0)
-                    FROM retur_penjualan_details rpd
-                    JOIN retur_penjualans rp ON rpd.retur_penjualan_id = rp.id
-                    JOIN order_items oi2 ON rpd.order_item_id = oi2.id
-                    JOIN orders o2 ON oi2.order_id = o2.id
-                    WHERE oi2.platform_product_id = platform_products.id
-                      AND rp.status IN ("draft", "selesai")
-                      AND o2.tanggal BETWEEN "' . $startDateCarbon->format('Y-m-d H:i:s') . '" 
-                      AND "' . $endDateCarbon->format('Y-m-d H:i:s') . '"
-                ) as qty_retur_individual'),
-                // Subquery untuk package quantity (untuk konversi)
-                DB::raw('(
-                    SELECT COALESCE(SUM(mb.quantity), 1)
-                    FROM mapping_barangs mb
-                    WHERE mb.platform_product_id = platform_products.id
-                      AND mb.is_active = 1
-                ) as package_quantity')
+                DB::raw('COALESCE(return_totals.qty_retur_individual, 0) as qty_retur_individual'),
+                DB::raw('COALESCE(package_totals.package_quantity, 1) as package_quantity')
             )
             ->groupBy('platform_products.id', 'platform_products.platform_product_name', 'platform_products.variant', 'platforms.id', 'platforms.name');
         
@@ -306,7 +311,7 @@ class ProductAnalyticsController extends Controller
         // Apply sorting at database level
         switch ($sortBy) {
             case 'quantity_lowest':
-                $query->orderByRaw('(SUM(order_items.quantity) - (qty_retur_individual / package_quantity)) ASC');
+                $query->orderByRaw('(SUM(order_items.quantity) - (COALESCE(MAX(return_totals.qty_retur_individual), 0) / COALESCE(MAX(package_totals.package_quantity), 1))) ASC');
                 break;
             case 'value_highest':
                 $query->orderByRaw('SUM(order_items.price_after_discount * order_items.quantity) DESC');
@@ -322,7 +327,7 @@ class ProductAnalyticsController extends Controller
                 break;
             case 'quantity_highest':
             default:
-                $query->orderByRaw('(SUM(order_items.quantity) - (qty_retur_individual / package_quantity)) DESC');
+                $query->orderByRaw('(SUM(order_items.quantity) - (COALESCE(MAX(return_totals.qty_retur_individual), 0) / COALESCE(MAX(package_totals.package_quantity), 1))) DESC');
                 break;
         }
         
@@ -330,10 +335,33 @@ class ProductAnalyticsController extends Controller
         $currentPage = $request->input('page', 1);
         $perPage = $limit;
         
-        // Get total count for pagination
-        $totalCount = DB::table(DB::raw("({$query->toSql()}) as sub"))
-            ->mergeBindings($query)
-            ->count();
+        // Count product groups from the same base filters without evaluating
+        // the per-product return and package subqueries used by the table query.
+        $countQuery = DB::table('order_items')
+            ->join('orders', 'order_items.order_id', '=', 'orders.id')
+            ->join('platform_products', 'order_items.platform_product_id', '=', 'platform_products.id')
+            ->join('platforms', 'platform_products.platform_id', '=', 'platforms.id')
+            ->whereBetween('orders.tanggal', [$startDateCarbon, $endDateCarbon])
+            ->whereNotNull('orders.platform_id')
+            ->whereNotExists(function($subquery) {
+                $subquery->select(DB::raw(1))
+                    ->from('retur_penjualans')
+                    ->whereColumn('retur_penjualans.order_id', 'orders.id')
+                    ->whereIn('retur_penjualans.status', ['draft', 'selesai']);
+            });
+
+        if ($selectedPlatform) {
+            $countQuery->where('platforms.id', $selectedPlatform);
+        }
+
+        if ($search) {
+            $countQuery->where(function($q) use ($search) {
+                $q->where('platform_products.platform_product_name', 'like', "%$search%")
+                    ->orWhere('platform_products.variant', 'like', "%$search%");
+            });
+        }
+
+        $totalCount = $countQuery->distinct()->count('platform_products.id');
         
         // Apply pagination
         $products = $query->skip(($currentPage - 1) * $perPage)
@@ -1224,14 +1252,14 @@ class ProductAnalyticsController extends Controller
             // Use pagination with limit 20 for better performance (max 20 for 22-column table)
             $perPage = min((int) $request->input('per_page', 20), 20); // Max 20 per page for performance
             
-            $startTime = microtime(true);
-            $productRows = $query->paginate($perPage);
-            $paginationTime = (microtime(true) - $startTime) * 1000; // milliseconds
-            
             // Get summary using database aggregates (never loads all rows)
             $startTime = microtime(true);
             $summary = $query->getSummary();
             $summaryTime = (microtime(true) - $startTime) * 1000; // milliseconds
+
+            $startTime = microtime(true);
+            $productRows = $query->paginate($perPage);
+            $paginationTime = (microtime(true) - $startTime) * 1000; // milliseconds
             
             // Log performance metrics if debug mode
             if (config('app.debug') && $request->has('debug_query')) {
@@ -1378,8 +1406,8 @@ class ProductAnalyticsController extends Controller
             
             // Use Query class - all calculations done in SQL
             $query = new \App\Queries\SalesByMasterProductSpecialQuery($request);
-            $productRows = $query->paginate(10);
             $summary = $query->getSummary();
+            $productRows = $query->paginate(10);
             
             // Get filter data for view
             $platforms = Platform::all();
@@ -1500,8 +1528,8 @@ class ProductAnalyticsController extends Controller
             $query = new \App\Queries\SalesByMasterProductQuery($request);
             $perPage = min((int) $request->input('per_page', 20), 20);
             
-            $productRows = $query->paginate($perPage);
             $summary = $query->getSummary();
+            $productRows = $query->paginate($perPage);
             
             return view('analytics.partials.sales_master_product_table', compact('productRows', 'summary'));
         } catch (\Exception $e) {
@@ -1546,8 +1574,8 @@ class ProductAnalyticsController extends Controller
             $query = new \App\Queries\SalesByMasterProductSpecialQuery($request);
             $perPage = min((int) $request->input('per_page', 20), 20);
             
-            $productRows = $query->paginate($perPage);
             $summary = $query->getSummary();
+            $productRows = $query->paginate($perPage);
             
             return view('analytics.partials.sales_master_product_table', compact('productRows', 'summary'));
         } catch (\Exception $e) {

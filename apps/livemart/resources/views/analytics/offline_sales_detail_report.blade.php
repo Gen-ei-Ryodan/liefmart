@@ -325,8 +325,16 @@
                             $totalVolumeAfterRetur = $sale->total_volume_after_returns ?? $sale->total_volume;
 
                             // Get invoice numbers for this sale
-                            $invoices = $sale->getInvoices();
-                            $invoiceNumbers = $invoices->pluck('invoice_number')->filter()->unique()->values();
+                            $invoiceNumbers = $sale->items
+                                ->flatMap(function ($item) {
+                                    return $item->barangKeluar->pluck('financeOffline');
+                                })
+                                ->filter()
+                                ->unique('id')
+                                ->pluck('invoice_number')
+                                ->filter()
+                                ->unique()
+                                ->values();
                         @endphp
                         <tr class="table-row-hover">
                             <td class="text-center">{{ $index + 1 }}</td>
